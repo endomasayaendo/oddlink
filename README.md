@@ -48,7 +48,8 @@ smoke-gently-carries-blue-key
 ```bash
 git clone https://github.com/endomasayaendo/oddlink.git
 cd oddlink
-pnpm bootstrap                           # install, set up .env, start Postgres, migrate, run the dev server
+pnpm bootstrap                           # start: install, set up .env, start Postgres, migrate, run the dev server
+pnpm stop                                # stop: the dev server and Postgres (data is kept)
 ```
 
 Then open http://localhost:3000. `pnpm bootstrap` is safe to run again at any time:
@@ -60,7 +61,14 @@ Then open http://localhost:3000. `pnpm bootstrap` is safe to run again at any ti
 5. Runs `pnpm db:migrate`.
 6. Starts `pnpm dev`. Pass `--no-dev` to stop after setup instead: `pnpm bootstrap --no-dev`.
 
-Before opening a pull request, run `pnpm verify`: it runs what CI runs, in the same order (`lint` → `typecheck` → `build` without `DATABASE_URL` → `test`) and stops at the first failure. It needs Postgres running (`pnpm bootstrap` or `pnpm db:up`) and never starts anything itself.
+To stop, press Ctrl+C in the terminal running the dev server, or run `pnpm stop` from the repository root. `pnpm stop`:
+
+1. Stops the dev server that `pnpm bootstrap` started from this checkout, if it is still running (for example in another terminal). It only signals the process `pnpm bootstrap` recorded, never whatever happens to be on port 3000.
+2. Stops the `oddlink-db` container with `docker stop`. The container and its data are kept, and the next `pnpm bootstrap` starts it again.
+
+The `oddlink-db` container is shared by every checkout and worktree on this machine, so stopping it also takes Postgres away from them (their dev servers and tests fail until it is started again). Use `pnpm stop --keep-db` to stop only the dev server.
+
+Before opening a pull request, run `pnpm verify`: it runs what CI runs, in the same order (`lint` → `typecheck` → migrations match `schema.ts` → `build` without `DATABASE_URL` → `test`) and stops at the first failure. CI also smoke-tests the production build, which `pnpm verify` skips; to run it locally, build first and point it at a database that does not exist yet (it is created and migrated): `SMOKE_DATABASE_URL=postgres://postgres:postgres@localhost:5432/oddlink_smoke node scripts/ci-smoke.mjs`. It needs Postgres running (`pnpm bootstrap` or `pnpm db:up`) and never starts anything itself.
 
 ### Manual setup
 
@@ -147,7 +155,7 @@ Every response (pages, the short-link `302`, the `404` pages, the API) gets a st
 
 ```
 oddlink/
-├── scripts/                          bootstrap.mjs / verify.mjs (plain Node, no dependencies)
+├── scripts/                          bootstrap.mjs / stop.mjs / verify.mjs (plain Node, no dependencies), ci-smoke.mjs (production smoke test)
 ├── apps/
 │   └── web/                          Next.js app
 │       ├── proxy.ts                  short-link redirects, `+` previews and the analytics 404 check (runs before routing)
@@ -181,17 +189,19 @@ Run from the repository root; Turborepo runs each task in every package that def
 
 | Command | |
 |---|---|
-| `pnpm bootstrap` | One-command local setup (see [Getting Started](#getting-started)); `--no-dev` skips starting the dev server |
-| `pnpm verify` | Run the CI checks locally: lint, typecheck, build (without `DATABASE_URL`), test. Needs Postgres running |
+| `pnpm bootstrap` | Start: one-command local setup (see [Getting Started](#getting-started)); `--no-dev` skips starting the dev server |
+| `pnpm stop` | Stop: the dev server started by `pnpm bootstrap`, then the `oddlink-db` container (data kept); `--keep-db` leaves the database running |
+| `pnpm verify` | Run the CI checks locally: lint, typecheck, migrations match the schema, build (without `DATABASE_URL`), test. Needs Postgres running |
 | `pnpm dev` / `build` / `start` | Next.js dev server / production build / production server |
-| `pnpm lint` / `typecheck` | Lint / type check |
+| `pnpm lint` / `typecheck` | Lint (fails on warnings; covers every package and `scripts/`) / type check |
 | `pnpm test` | Run tests (needs `db:up`; creates `oddlink_test` automatically) |
-| `pnpm db:up` / `db:down` | Start / stop Postgres |
+| `pnpm test:scripts` | Test `scripts/stop.mjs` (uses a throwaway container; the Docker tests are skipped if Docker is not running) |
+| `pnpm db:up` / `db:down` | Create and start Postgres / remove the container (the data volume is kept) |
 | `pnpm db:generate` | Generate a migration after changing `apps/web/lib/db/schema.ts` |
 | `pnpm db:migrate` | Apply migrations |
 | `pnpm --filter web link:disable` / `link:enable` / `link:delete` `<code>` | Operator commands (see [Operator commands](#operator-commands)) |
 
-CI (GitHub Actions) runs lint, typecheck, build and test on every pull request and push to `main`.
+CI (GitHub Actions) runs lint, typecheck, a check that the committed migrations match `schema.ts`, build, a smoke test of the production server (`scripts/ci-smoke.mjs`) and test on every pull request and push to `main`.
 
 ### Operator commands
 
@@ -220,6 +230,15 @@ unset DATABASE_URL
 
 ---
 
+## Deploying to Vercel
+
+Create the Vercel project with **Root Directory** set to `apps/web`; Vercel installs and builds from there, so it reads the Node.js version from `apps/web/package.json`.
+
+- **Node.js version:** `apps/web/package.json` pins `"engines": { "node": "26.x" }`, the same major as `.nvmrc` and CI. Vercel's `engines.node` overrides the project's **Node.js Version** setting (Settings → Build and Deployment), but set that to **26.x** too so the two never disagree. Keep a single `N.x` major: an open range such as `>=26` lets Vercel move to a newer major on its own. To change the major, update `.nvmrc`, `apps/web` `engines` and `@types/node` together, and keep the root `engines` range admitting it; `apps/web/tests/node-version.test.ts` fails if they disagree.
+- **Environment variables:** see [Environment Variables](#environment-variables); set the production ones for Preview as well as Production.
+
+---
+
 ## Environment Variables
 
 Set in `apps/web/.env`, or in the shell (`turbo.json` passes these through to the tasks).
@@ -234,7 +253,7 @@ Set in `apps/web/.env`, or in the shell (`turbo.json` passes these through to th
 | `ISSUE_RATE_LIMIT_WINDOW_SECONDS` | dev-only value | In production | Rate-limit window length in seconds (positive integer) |
 | `ALLOW_LOCAL_PRODUCTION` | — | No | `1` lets a production build run on your machine with local `BASE_URL` / `DATABASE_URL` (see below). An error on Vercel; never set it in a deploy environment |
 | `APP_TIME_ZONE` | `Asia/Tokyo` | No | IANA time zone name (e.g. `Asia/Tokyo`, `UTC`) for daily click counts and dates; offsets like `+09:00` are rejected |
-| `TEST_DATABASE_URL` | — | For `pnpm test` | Database used by the tests (not read by the app) |
+| `TEST_DATABASE_URL` | — | For `pnpm test` | Database used by the tests (not read by the app). The tests truncate its tables, so they refuse to run unless the database name ends in `_test` or `_test_<suffix>` (e.g. `oddlink_test`, `oddlink_test_97`) |
 | `DB_NAME` / `DB_USERNAME` / `DB_PASSWORD` | `oddlink` / `postgres` / `postgres` | No | Used by `apps/web/docker-compose.yml` |
 
 The app validates these at startup (`apps/web/lib/env.ts`). In production (`next start`), a missing `BASE_URL`, `DATABASE_URL`, `SAFE_BROWSING_API_KEY`, `RATE_LIMIT_SECRET`, `ISSUE_RATE_LIMIT_MAX` or `ISSUE_RATE_LIMIT_WINDOW_SECONDS`, or any malformed value, prints every problem and exits. In development and tests, missing values fall back to the defaults. `next build` needs none of them.
