@@ -45,7 +45,7 @@ Runner-up: D, if the extra query per issue ever matters or limits are needed on 
 ## Consequences
 
 - New table `rate_limits` (migration `0003_rate_limits`). Rows are small, one per active client. Purging old rows by `window_start` belongs with the retention work in #35.
-- Three new environment variables (README, `.env.example`, `turbo.json`).
+- Three new environment variables (README, `.env.example`, `turbo.json`). The schema in `apps/web/lib/env.ts` is the list of variables, and `apps/web/tests/env-manifest.test.ts` fails until the README table, `.env.example`, `turbo.json` and `vitest.config.mts` all list a new one (#174).
 - **Trusting `x-real-ip` / `x-forwarded-for` is only safe behind a proxy that overwrites them.** Vercel's edge is assumed to (to be confirmed on a Preview deployment). A self-hosted deployment must put a reverse proxy in front that overwrites `X-Forwarded-For` / `X-Real-IP`; otherwise clients can choose their own bucket.
 
 ## Open questions / risks

@@ -25,6 +25,10 @@ export default defineConfig({
     fileParallelism: false,
     env: {
       DATABASE_URL: withTestClock(process.env.TEST_DATABASE_URL)!,
+      // The local test database takes plain TCP, whatever a developer's .env sets for the dev one.
+      DATABASE_CA_CERT: "",
+      // Unset even if a developer uncommented it in .env; the tests that need it stub it.
+      ALLOW_LOCAL_PRODUCTION: "",
       BASE_URL: "http://localhost:3000",
       APP_TIME_ZONE: "Asia/Tokyo",
       // Never call Google from tests, even if a developer's .env has a key; tests mock fetch.

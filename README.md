@@ -260,17 +260,18 @@ Create the Vercel project with **Root Directory** set to `apps/web`; Vercel inst
 
 Set in `apps/web/.env`, or in the shell (`turbo.json` passes these through to the tasks).
 
+To add a variable, add it to the schema in `apps/web/lib/env.ts`; `apps/web/tests/env-manifest.test.ts` then fails until this table, `apps/web/.env.example`, `turbo.json` (`build.env` and `dev.passThroughEnv`) and the `test.env` of `apps/web/vitest.config.mts` list it.
+
 | Variable | Default | Required | Description |
 |----------|---------|----------|-------------|
 | `DATABASE_URL` | — | In production | Postgres connection string (`postgres://` or `postgresql://`). In production it must not point to this machine (see below). TLS query parameters (`sslmode`, `ssl`, `sslrootcert`, …) are rejected: TLS is set by `DATABASE_CA_CERT` |
 | `DATABASE_CA_CERT` | — | In production, and whenever `DATABASE_URL` is not on this machine | CA certificate the database server must chain to, as PEM text (newlines, or literal `\n` on one line) or that PEM base64-encoded. When set, the app connects over TLS and verifies the certificate and host name; when unset, it connects without TLS, which is only accepted for a database on this machine (see [Database connection](#database-connection)) |
-| `ALLOW_LOCAL_PRODUCTION` | — | No | `1` lets a production process on this machine use local URLs (see below) and, with a local `DATABASE_URL`, run without `DATABASE_CA_CERT`. An error on Vercel |
+| `ALLOW_LOCAL_PRODUCTION` | — | No | `1` lets a production process on this machine use local URLs (see below) and, with a local `DATABASE_URL`, run without `DATABASE_CA_CERT`. An error on Vercel; never set it in a deploy environment |
 | `BASE_URL` | `http://localhost:3000` | In production | Absolute `http`/`https` URL used in generated short links; no credentials, query or fragment; trailing slashes are removed. In production it must be `https` and must not point to this machine (see below) |
 | `SAFE_BROWSING_API_KEY` | — | In production | Google Safe Browsing API key used to refuse phishing/malware URLs when issuing. Without it (dev, tests) the check is skipped with one warning |
 | `RATE_LIMIT_SECRET` | dev-only value | In production | Secret (32+ characters, e.g. `openssl rand -hex 32`) used to HMAC client addresses for rate limiting |
 | `ISSUE_RATE_LIMIT_MAX` | dev-only value | In production | Links one client may issue per window (positive integer) |
 | `ISSUE_RATE_LIMIT_WINDOW_SECONDS` | dev-only value | In production | Rate-limit window length in seconds (positive integer) |
-| `ALLOW_LOCAL_PRODUCTION` | — | No | `1` lets a production build run on your machine with local `BASE_URL` / `DATABASE_URL` (see below). An error on Vercel; never set it in a deploy environment |
 | `APP_TIME_ZONE` | `Asia/Tokyo` | No | IANA time zone name (e.g. `Asia/Tokyo`, `UTC`) for daily click counts and dates; offsets like `+09:00` are rejected |
 | `TEST_DATABASE_URL` | — | For `pnpm test` | Database used by the tests (not read by the app). The tests truncate its tables, so they refuse to run unless the database name ends in `_test` or `_test_<suffix>` (e.g. `oddlink_test`, `oddlink_test_97`) |
 | `TEST_CLOCK_START` | — | No | Tests only: an ISO 8601 instant (e.g. `2028-02-29T14:59:59.99Z`) at which every test starts, on both the JS clock and the database `now()`, to check that tests pass just before a minute, day or leap-day boundary |
