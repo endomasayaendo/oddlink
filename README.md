@@ -97,6 +97,8 @@ If the port is taken, or `pnpm db:up` complains that the name `oddlink-db` is in
 | `GET /{shortCode}+` | Preview page (rewritten to `/preview/{shortCode}`): shows the destination host and full address, created / expires dates and total clicks, and a "Continue" button that goes through the short link itself. Viewing it never counts as a click. Unknown, unusable or malformed codes get a real `404`; disabled or deleted links get `410 Gone`; expired links get a page with an "Expired" banner and no button. `no-store`, `noindex`. A transparency feature for the person holding the link, not an abuse filter |
 | `/analytics/{shortCode}` | Total clicks, created / expires dates, and daily clicks. `proxy.ts` checks the code first so unknown codes get a real `404` and disabled or deleted ones `410 Gone` |
 
+Short links (`/{shortCode}` and `/{shortCode}+`) answer only `GET`, `HEAD` and `OPTIONS`; any other method gets `405` with `Allow: GET, HEAD, OPTIONS`, and is never counted as a click.
+
 ### `POST /api/issue`
 
 ```bash
@@ -125,6 +127,8 @@ curl -i http://localhost:3000/api/health
 ```
 
 The home page never touches the database, so a monitor pointed at `/` cannot tell when short links start failing with `503`. Point an uptime monitor (UptimeRobot or similar) at `/api/health` instead. On Supabase Free, its regular requests also keep the project from being paused for inactivity.
+
+Methods other than `POST` and `OPTIONS` get `405` with `Allow: OPTIONS, POST`.
 
 ### Safe Browsing check
 
