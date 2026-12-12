@@ -1,6 +1,8 @@
 // `pnpm verify`: the same checks CI runs (.github/workflows/ci.yml), in the same order.
 // It needs Postgres for the tests but never starts anything itself; use `pnpm bootstrap` for that.
-import { canConnect, capture, die, info, ok, pnpm, readWebEnv, step } from "./lib.mjs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { canConnect, capture, die, info, ok, pnpm, readWebEnv, ROOT, step } from "./lib.mjs";
 
 if (process.argv.length > 2) {
   die(`Unknown argument: ${process.argv.slice(2).join(" ")}`, "Usage: pnpm verify");
@@ -33,10 +35,16 @@ if (!(await canConnect(host, port))) {
 // that was generated but not yet committed pass.
 const drizzleStatus = () => capture("git", ["status", "--porcelain", "apps/web/drizzle"]).stdout;
 
-// CI builds with no DATABASE_URL on purpose, so a build-time DB read fails loudly. Locally the
-// variables may come from the shell or apps/web/.env; Next.js does not override a variable that is
-// already defined (even as ""), and apps/web/lib/env.ts treats "" as unset. `--force` stops turbo
-// from replaying a cached build, which would skip the check.
+// CI builds with no app variables at all (no DATABASE_URL on purpose, so a build-time DB read fails
+// loudly). Locally they may come from the shell or apps/web/.env, so every one is set to "": Next.js
+// does not override a variable that is already defined (even as ""), and apps/web/lib/env.ts treats
+// "" as unset. The names come from turbo.json's build.env, which apps/web/tests/env-manifest.test.ts
+// keeps equal to the schema's variables. `--force` stops turbo from replaying a cached build, which
+// would skip the check.
+const buildEnvNames = JSON.parse(readFileSync(join(ROOT, "turbo.json"), "utf8")).tasks?.build?.env;
+if (!Array.isArray(buildEnvNames) || buildEnvNames.length === 0) {
+  die("turbo.json has no tasks.build.env list, so the build stage cannot blank the app's variables.");
+}
 const stages = [
   { name: "lint", args: ["lint"] },
   { name: "typecheck", args: ["typecheck"] },
@@ -52,7 +60,7 @@ const stages = [
   {
     name: "build",
     args: ["build", "--force"],
-    env: { DATABASE_URL: "", DATABASE_CA_CERT: "", BASE_URL: "", APP_TIME_ZONE: "" },
+    env: Object.fromEntries(buildEnvNames.map((name) => [name, ""])),
   },
   { name: "test", args: ["test"] },
 ];

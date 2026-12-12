@@ -244,7 +244,7 @@ const positiveIntValue = z
       .max(INT4_MAX - 1, { error: "is too large" }),
   );
 
-type SchemaContext = { onVercel: boolean; allowLocal: boolean; caOptional: boolean };
+export type SchemaContext = { onVercel: boolean; allowLocal: boolean; caOptional: boolean };
 
 function buildSchema(mode: EnvMode, { onVercel, allowLocal, caOptional }: SchemaContext) {
   const baseUrl =
@@ -325,6 +325,25 @@ function buildSchema(mode: EnvMode, { onVercel, allowLocal, caOptional }: Schema
 }
 
 /**
+ * The variables a schema built for `mode` and `context` reads, in schema order. The keys are meant
+ * not to depend on either (only the rules for each value do); tests/env-manifest.test.ts checks
+ * that every combination gives the same list.
+ */
+export function envVariableNames(
+  mode: EnvMode,
+  context: SchemaContext = { onVercel: false, allowLocal: false, caOptional: false },
+): string[] {
+  return Object.keys(buildSchema(mode, context).shape);
+}
+
+/**
+ * Every variable the app reads through this module, in schema order, taken from the strictest
+ * (`runtime`) schema. tests/env-manifest.test.ts checks that turbo.json, .env.example, the README
+ * and vitest.config.mts list each of them.
+ */
+export const ENV_VARIABLE_NAMES: readonly string[] = envVariableNames("runtime");
+
+/**
  * Validates the environment and throws one Error listing every problem. Messages are built from
  * issue paths and our own text only, never from the input values: DATABASE_URL holds a password, and
  * SAFE_BROWSING_API_KEY and RATE_LIMIT_SECRET are secrets.
@@ -334,17 +353,10 @@ export function parseEnv(source: EnvSource, mode: EnvMode): Env {
   const allowLocal = mode === "runtime" && !onVercel && source[ALLOW_LOCAL_PRODUCTION] === "1";
   // A local production run against the Docker Postgres may skip TLS; any other database may not.
   const caOptional = allowLocal && isLocalDatabaseUrl(source.DATABASE_URL);
-  const result = buildSchema(mode, { onVercel, allowLocal, caOptional }).safeParse({
-    BASE_URL: source.BASE_URL,
-    DATABASE_URL: source.DATABASE_URL,
-    DATABASE_CA_CERT: source.DATABASE_CA_CERT,
-    APP_TIME_ZONE: source.APP_TIME_ZONE,
-    SAFE_BROWSING_API_KEY: source.SAFE_BROWSING_API_KEY,
-    RATE_LIMIT_SECRET: source.RATE_LIMIT_SECRET,
-    ISSUE_RATE_LIMIT_MAX: source.ISSUE_RATE_LIMIT_MAX,
-    ISSUE_RATE_LIMIT_WINDOW_SECONDS: source.ISSUE_RATE_LIMIT_WINDOW_SECONDS,
-    [ALLOW_LOCAL_PRODUCTION]: source[ALLOW_LOCAL_PRODUCTION],
-  });
+  const schema = buildSchema(mode, { onVercel, allowLocal, caOptional });
+  // The schema's keys are the one list of variables: each is read from `source` under its own name.
+  const input = Object.fromEntries(Object.keys(schema.shape).map((key) => [key, source[key]]));
+  const result = schema.safeParse(input);
   if (!result.success) {
     const lines = result.error.issues.map((issue) => `- ${issue.path.join(".")}: ${issue.message}`);
     throw new Error(`Invalid environment variables:\n${lines.join("\n")}`);
