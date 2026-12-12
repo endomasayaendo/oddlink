@@ -68,7 +68,7 @@ To stop, press Ctrl+C in the terminal running the dev server, or run `pnpm stop`
 
 The `oddlink-db` container is shared by every checkout and worktree on this machine, so stopping it also takes Postgres away from them (their dev servers and tests fail until it is started again). Use `pnpm stop --keep-db` to stop only the dev server.
 
-Before opening a pull request, run `pnpm verify`: it runs what CI runs, in the same order (`lint` → `typecheck` → `build` without `DATABASE_URL` → `test`) and stops at the first failure. It needs Postgres running (`pnpm bootstrap` or `pnpm db:up`) and never starts anything itself.
+Before opening a pull request, run `pnpm verify`: it runs what CI runs, in the same order (`lint` → `typecheck` → migrations match `schema.ts` → `build` without `DATABASE_URL` → `test`) and stops at the first failure. CI also smoke-tests the production build, which `pnpm verify` skips; to run it locally, build first and point it at a database that does not exist yet (it is created and migrated): `SMOKE_DATABASE_URL=postgres://postgres:postgres@localhost:5432/oddlink_smoke node scripts/ci-smoke.mjs`. It needs Postgres running (`pnpm bootstrap` or `pnpm db:up`) and never starts anything itself.
 
 ### Manual setup
 
@@ -92,6 +92,7 @@ If the port is taken, or `pnpm db:up` complains that the name `oddlink-db` is in
 |---|---|
 | `/` | Shorten a URL (Server Action) and see your recent links (stored in `localStorage`) |
 | `POST /api/issue` | Shorten a URL from anywhere else (see below) |
+| `GET /api/health` | Health check: runs `SELECT 1` against the database (see below) |
 | `GET /{shortCode}` | Handled in `proxy.ts`: counts and logs the access in one SQL statement, then `302`s to the original URL (`503` if that write fails). Unknown or expired codes get a real `404`; disabled or deleted links get `410 Gone` (a static page, `no-store`, `noindex`, never the destination) |
 | `GET /{shortCode}+` | Preview page (rewritten to `/preview/{shortCode}`): shows the destination host and full address, created / expires dates and total clicks, and a "Continue" button that goes through the short link itself. Viewing it never counts as a click. Unknown, unusable or malformed codes get a real `404`; disabled or deleted links get `410 Gone`; expired links get a page with an "Expired" banner and no button. `no-store`, `noindex`. A transparency feature for the person holding the link, not an abuse filter |
 | `/analytics/{shortCode}` | Total clicks, created / expires dates, and daily clicks. `proxy.ts` checks the code first so unknown codes get a real `404` and disabled or deleted ones `410 Gone` |
@@ -111,9 +112,19 @@ curl -X POST http://localhost:3000/api/issue \
 }
 ```
 
-The request must be sent with `Content-Type: application/json` (a `charset` parameter is fine); anything else gets `415` before the body is read or the request counts toward the rate limit.
+The request must be sent with `Content-Type: application/json` (a `charset` parameter is fine); anything else gets `415` before the body is read or the request counts toward the rate limit. The body may be at most 16 KiB; a larger one gets `413`, checked from `Content-Length` when present and by stopping the read once the limit is passed otherwise, also before the request counts toward the rate limit.
 
-Errors return `{"message": "..."}`: `400` for a blank or invalid URL (only `http`/`https` are accepted), `422` if Google Safe Browsing flags the URL (the body also carries `"advisory": "Advisory provided by Google"` and `"advisoryUrl"`), `429` with a `Retry-After` header (seconds) when the client has issued too many links recently (see [Rate limiting](#rate-limiting)), `503` if no unique phrase could be generated.
+Errors return `{"message": "..."}`: `400` for a blank or invalid URL (only `http`/`https` are accepted), `413` if the body is larger than 16 KiB, `415` if the `Content-Type` is not JSON, `422` if Google Safe Browsing flags the URL (the body also carries `"advisory": "Advisory provided by Google"` and `"advisoryUrl"`), `429` with a `Retry-After` header (seconds) when the client has issued too many links recently (see [Rate limiting](#rate-limiting)), `503` if no unique phrase could be generated.
+
+### `GET /api/health`
+
+Answers `200 {"status":"ok"}` when the database responds to `SELECT 1` within 2.5 seconds, and `503 {"status":"unavailable"}` when it fails or times out. `HEAD` gives the same status with no body. Responses are `Cache-Control: no-store` and `X-Robots-Tag: noindex`, and never include error details; the cause is logged server-side. The route runs on every request (never prerendered) and does not go through `proxy.ts`.
+
+```bash
+curl -i http://localhost:3000/api/health
+```
+
+The home page never touches the database, so a monitor pointed at `/` cannot tell when short links start failing with `503`. Point an uptime monitor (UptimeRobot or similar) at `/api/health` instead. On Supabase Free, its regular requests also keep the project from being paused for inactivity.
 
 ### Safe Browsing check
 
@@ -155,11 +166,11 @@ Every response (pages, the short-link `302`, the `404` pages, the API) gets a st
 
 ```
 oddlink/
-├── scripts/                          bootstrap.mjs / stop.mjs / verify.mjs (plain Node, no dependencies)
+├── scripts/                          bootstrap.mjs / stop.mjs / verify.mjs (plain Node, no dependencies), ci-smoke.mjs (production smoke test)
 ├── apps/
 │   └── web/                          Next.js app
 │       ├── proxy.ts                  short-link redirects, `+` previews and the analytics 404 check (runs before routing)
-│       ├── app/                      routes only: home, analytics, preview, not-found, api/issue
+│       ├── app/                      routes only: home, analytics, preview, not-found, api/issue, api/health
 │       ├── lib/
 │       │   ├── middleware/           redirect / preview / analytics handling used by proxy.ts
 │       │   ├── links/                issuing, resolving and counting links
@@ -191,9 +202,9 @@ Run from the repository root; Turborepo runs each task in every package that def
 |---|---|
 | `pnpm bootstrap` | Start: one-command local setup (see [Getting Started](#getting-started)); `--no-dev` skips starting the dev server |
 | `pnpm stop` | Stop: the dev server started by `pnpm bootstrap`, then the `oddlink-db` container (data kept); `--keep-db` leaves the database running |
-| `pnpm verify` | Run the CI checks locally: lint, typecheck, build (without `DATABASE_URL`), test. Needs Postgres running |
+| `pnpm verify` | Run the CI checks locally: lint, typecheck, migrations match the schema, build (without `DATABASE_URL`), test. Needs Postgres running |
 | `pnpm dev` / `build` / `start` | Next.js dev server / production build / production server |
-| `pnpm lint` / `typecheck` | Lint / type check |
+| `pnpm lint` / `typecheck` | Lint (fails on warnings; covers every package and `scripts/`) / type check |
 | `pnpm test` | Run tests (needs `db:up`; creates `oddlink_test` automatically) |
 | `pnpm test:scripts` | Test `scripts/stop.mjs` (uses a throwaway container; the Docker tests are skipped if Docker is not running) |
 | `pnpm db:up` / `db:down` | Create and start Postgres / remove the container (the data volume is kept) |
@@ -201,7 +212,7 @@ Run from the repository root; Turborepo runs each task in every package that def
 | `pnpm db:migrate` | Apply migrations |
 | `pnpm --filter web link:disable` / `link:enable` / `link:delete` `<code>` | Operator commands (see [Operator commands](#operator-commands)) |
 
-CI (GitHub Actions) runs lint, typecheck, build and test on every pull request and push to `main`.
+CI (GitHub Actions) runs lint, typecheck, a check that the committed migrations match `schema.ts`, build, a smoke test of the production server (`scripts/ci-smoke.mjs`) and test on every pull request and push to `main`.
 
 ### Operator commands
 
@@ -232,6 +243,15 @@ These commands use the app's connection code, so for a TLS database also export 
 
 ---
 
+## Deploying to Vercel
+
+Create the Vercel project with **Root Directory** set to `apps/web`; Vercel installs and builds from there, so it reads the Node.js version from `apps/web/package.json`.
+
+- **Node.js version:** `apps/web/package.json` pins `"engines": { "node": "26.x" }`, the same major as `.nvmrc` and CI. Vercel's `engines.node` overrides the project's **Node.js Version** setting (Settings → Build and Deployment), but set that to **26.x** too so the two never disagree. Keep a single `N.x` major: an open range such as `>=26` lets Vercel move to a newer major on its own. To change the major, update `.nvmrc`, `apps/web` `engines` and `@types/node` together, and keep the root `engines` range admitting it; `apps/web/tests/node-version.test.ts` fails if they disagree.
+- **Environment variables:** see [Environment Variables](#environment-variables); set the production ones for Preview as well as Production.
+
+---
+
 ## Environment Variables
 
 Set in `apps/web/.env`, or in the shell (`turbo.json` passes these through to the tasks).
@@ -248,7 +268,7 @@ Set in `apps/web/.env`, or in the shell (`turbo.json` passes these through to th
 | `ISSUE_RATE_LIMIT_WINDOW_SECONDS` | dev-only value | In production | Rate-limit window length in seconds (positive integer) |
 | `ALLOW_LOCAL_PRODUCTION` | — | No | `1` lets a production build run on your machine with local `BASE_URL` / `DATABASE_URL` (see below). An error on Vercel; never set it in a deploy environment |
 | `APP_TIME_ZONE` | `Asia/Tokyo` | No | IANA time zone name (e.g. `Asia/Tokyo`, `UTC`) for daily click counts and dates; offsets like `+09:00` are rejected |
-| `TEST_DATABASE_URL` | — | For `pnpm test` | Database used by the tests (not read by the app) |
+| `TEST_DATABASE_URL` | — | For `pnpm test` | Database used by the tests (not read by the app). The tests truncate its tables, so they refuse to run unless the database name ends in `_test` or `_test_<suffix>` (e.g. `oddlink_test`, `oddlink_test_97`) |
 | `DB_NAME` / `DB_USERNAME` / `DB_PASSWORD` | `oddlink` / `postgres` / `postgres` | No | Used by `apps/web/docker-compose.yml` |
 
 The app validates these at startup (`apps/web/lib/env.ts`). In production (`next start`), a missing `BASE_URL`, `DATABASE_URL`, `DATABASE_CA_CERT`, `SAFE_BROWSING_API_KEY`, `RATE_LIMIT_SECRET`, `ISSUE_RATE_LIMIT_MAX` or `ISSUE_RATE_LIMIT_WINDOW_SECONDS`, or any malformed value, prints every problem and exits. In development and tests, missing values fall back to the defaults. `next build` needs none of them.
