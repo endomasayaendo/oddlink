@@ -18,6 +18,7 @@ import {
   sleep,
   step,
   warn,
+  warnIfDbOnAllInterfaces,
   writeDevRecord,
 } from "./lib.mjs";
 
@@ -108,6 +109,9 @@ async function ensureDatabase() {
   }
   await waitUntilHealthy();
   ok(`${DB_CONTAINER} is healthy.`);
+  // A reused container keeps whatever port binding it was created with. Checked only now because a
+  // stopped container reports no published ports.
+  if (state !== null) warnIfDbOnAllInterfaces();
 }
 
 async function startDev() {
