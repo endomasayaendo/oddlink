@@ -1,5 +1,5 @@
-import { eq } from "drizzle-orm";
-import { describe, expect, it, vi } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
 import { accessLog, urlMappings } from "@/lib/db/schema";
 import { linkState } from "@/lib/links/link-state";
@@ -102,6 +102,52 @@ describe("link-control CLI main", () => {
     expect(await main(["disable", CODE], t.io)).toBe(1);
     expect(t.err).toEqual(["error: the database operation failed (ECONNREFUSED)"]);
     spy.mockRestore();
+  });
+
+  describe("a delete that fails after the tombstone commits", () => {
+    afterEach(async () => {
+      await db.execute(sql`DROP TRIGGER IF EXISTS fail_access_log_delete ON access_log`);
+      await db.execute(sql`DROP FUNCTION IF EXISTS fail_access_log_delete()`);
+    });
+
+    it("says the link may already be deleted and that running it again removes the remaining logs", async () => {
+      await insertLink();
+      // Every DELETE on access_log fails, so the delete stops after its tombstone has committed.
+      await db.execute(sql`
+        CREATE FUNCTION fail_access_log_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'log removal interrupted'; END $$
+      `);
+      await db.execute(sql`
+        CREATE TRIGGER fail_access_log_delete BEFORE DELETE ON access_log
+        FOR EACH STATEMENT EXECUTE FUNCTION fail_access_log_delete()
+      `);
+
+      let t = io();
+      expect(await main(["delete", "--yes", CODE], t.io)).toBe(1);
+      // P0001: raise_exception.
+      expect(t.err).toEqual([
+        "error: the database operation failed (P0001)",
+        `the link may already be deleted; running the same delete again removes its remaining access logs: ${CODE}`,
+      ]);
+      expect(t.out).toEqual([]);
+      expect(await stateOf()).toBe("deleted");
+      expect(await db.select().from(accessLog)).toHaveLength(1);
+
+      await db.execute(sql`DROP TRIGGER fail_access_log_delete ON access_log`);
+      t = io();
+      expect(await main(["delete", "--yes", CODE], t.io)).toBe(0);
+      expect(t.out).toEqual([`deleted: ${CODE}`]);
+      expect(t.err).toEqual([]);
+      expect(await db.select().from(accessLog)).toEqual([]);
+    });
+
+    it("adds nothing for a failed disable or enable", async () => {
+      const t = io();
+      const spy = vi.spyOn(db, "execute").mockRejectedValueOnce(Object.assign(new Error("boom"), { code: "57014" }));
+      expect(await main(["enable", CODE], t.io)).toBe(1);
+      expect(t.err).toEqual(["error: the database operation failed (57014)"]);
+      spy.mockRestore();
+    });
   });
 
   it("finds the code on the cause of a wrapped driver error", async () => {

@@ -119,6 +119,8 @@ Better Auth's tables (`user`, `session`, `account`, `verification`) are generate
 2. Set `owner_id = NULL` on those tombstones.
 3. Delete the user, sessions and accounts.
 
+Note (2026-12-12, #176): `deleteLink` now commits in pieces (the tombstone, then the logs in batches, each in its own transaction), so it cannot run inside this transaction. Account deletion will need to tombstone and clear `owner_id` in the transaction, then remove the logs after it commits the way `deleteLink` does, and be safe to rerun if that later step fails.
+
 Alternative considered and rejected by the PO: keep owned links working and turn them anonymous instead. Shared links keep redirecting, but nobody but the operator can stop them afterwards, which is the opposite of what the user asked for when they deleted their account.
 
 ADR 0002's Phase 2 check constraint should therefore forbid only `disabled_by = 'owner'` on an anonymous row; a tombstone with `deleted_by = 'owner'` and no owner is valid after account deletion. A disabled-by-owner link must be re-enabled or deleted before its owner disappears, which step 1 guarantees.

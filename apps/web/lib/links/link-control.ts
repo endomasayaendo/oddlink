@@ -4,9 +4,10 @@ import type { LinkActor } from "@/lib/links/link-state";
 
 /**
  * The only module that changes a link's state: disable, enable and delete (tombstone).
- * Every rule (who may override or clear whose disable, tombstoning, clearing logs) is
- * enforced in the WHERE clause of the writing statement, and the failure reason is derived from the
- * row that same statement locked. Nothing is checked first and written afterwards.
+ * Every rule (who may override or clear whose disable, tombstoning) is enforced in the WHERE clause
+ * of the writing statement, and the failure reason is derived from the row that same statement
+ * locked. Nothing is checked first and written afterwards. A delete clears logs only after its
+ * tombstone statement has found the row deleted, and only that row's (see deleteLink).
  */
 
 /** Who is acting. `owner` is not supported yet and is rejected. */
@@ -74,46 +75,123 @@ export async function enableLink(shortCode: string, principal: Principal): Promi
 /**
  * Deletes a link irreversibly: the row stays as a tombstone that keeps its short_code forever (so
  * the phrase is never issued again), its URL and count are cleared, any disable is dropped, and
- * its access_log rows are removed. Deleting a tombstone again is `changed: false`.
+ * its access_log rows are removed. `changed: true` when this call made the tombstone or removed logs
+ * that an earlier, interrupted delete left behind; deleting a clean tombstone again is
+ * `changed: false`.
  *
- * Two statements in one transaction rather than one CTE. Under READ COMMITTED a CTE's
- * `DELETE FROM access_log` would use the statement's start snapshot: if a redirect holding the row
- * lock commits its log row while the tombstone UPDATE waits for that lock, the DELETE would not see
- * that row and leave it behind. Statement (1) takes the row lock, so redirects after it wait and
- * then fail isActiveLink; statement (2) starts with a fresh snapshot that sees every log row
- * committed before the lock was ours.
+ * (1) The tombstone is one statement committed on its own, so the row lock that redirects to this
+ * link wait for is held only as long as that statement, never while the logs are removed. A
+ * heavily clicked link may have far more logs than fit in a short statement, and redirects waiting
+ * on its row hold their pool connections until their own statement timeout; enough of them would
+ * starve redirects of every other link too (#176). With every url_mappings row lock held by one
+ * short statement, the redirect statement needs no lock_timeout of its own (setting one per
+ * statement would cost the hot path a transaction and extra round trips).
  *
- * Both statements run under DELETE_TIMEOUTS instead of the pool's statement timeout. While the
- * transaction runs, redirects to this link wait for its row lock (and fail at their own statement
- * timeout); a link disabled beforehand is skipped by redirects without waiting.
+ * (2) The logs are removed afterwards, in later statements. None is left behind: once (1) has
+ * committed, isActiveLink excludes the row, so a redirect that waited for the lock re-checks the
+ * new row version and neither counts nor logs; a redirect that held the lock first has committed
+ * its log row before (1) gets the lock. Each statement of (2) starts after (1) committed, under READ
+ * COMMITTED with a fresh snapshot, and sees every such row. (A single CTE doing both would not: its
+ * DELETE would use the snapshot taken before the tombstone UPDATE waited for the lock.)
+ *
+ * If (2) fails part-way, the link is already deleted and stays so; running deleteLink again on the
+ * tombstone removes the remaining logs, without re-stamping who deleted it or when. Two deletes of
+ * the same link running at once take turns on each batch of (2) (see deleteAccessLogs); each either
+ * returns once no log of the link is left or fails (e.g. on lock_timeout) and can be run again.
+ *
+ * deleteLink commits in pieces, each on a pooled connection of its own: (1) and every batch of (2)
+ * are separate transactions. It cannot be composed into an outer transaction (such as the account
+ * deletion in ADR 0003): a caller that needs one must tombstone inside it and remove the logs after
+ * it commits, the way this function does.
  */
 export async function deleteLink(shortCode: string, principal: DeletePrincipal): Promise<ControlResult> {
   const actor = supportedActor(principal);
-  return db.transaction(async (tx) => {
-    await tx.execute(DELETE_TIMEOUTS);
-    // (1) Tombstone.
-    const { rows } = await tx.execute<{ outcome: Outcome; id: string | null }>(
-      controlStatement(
-        shortCode,
-        sql`original_url = NULL, access_count = 0, deleted_at = now(), deleted_by = ${actor}, disabled_at = NULL, disabled_by = NULL`,
-        sql`TRUE`,
-        sql`'unchanged'`,
-      ),
-    );
-    const { outcome, id } = rows[0];
-    // (2) Remove this link's logs, only when (1) made the tombstone.
-    if (outcome === "changed") await tx.execute(sql`DELETE FROM access_log WHERE url_mapping_id = ${id}`);
-    return toResult(outcome === "deleted" ? "unchanged" : outcome);
-  });
+  // (1) Tombstone, under the pool's statement timeout like disable and enable.
+  const { rows } = await db.execute<{ outcome: Outcome; id: string | null }>(
+    controlStatement(
+      shortCode,
+      sql`original_url = NULL, access_count = 0, deleted_at = now(), deleted_by = ${actor}, disabled_at = NULL, disabled_by = NULL`,
+      sql`TRUE`,
+      sql`'unchanged'`,
+    ),
+  );
+  const { outcome, id } = rows[0];
+  if (outcome !== "changed" && outcome !== "deleted") return toResult(outcome);
+  // (2) Remove this link's logs: those of the tombstone just made, or any an earlier delete left.
+  const removed = await deleteAccessLogs(id!);
+  return toResult(outcome === "changed" || removed > 0 ? "changed" : "unchanged");
+}
+
+/** Rows removed per log DELETE. Exported so tests can make a link need more than one batch. */
+export const LOG_DELETE_BATCH = 10_000;
+
+/**
+ * First key of the advisory lock that serialises log removal for one link; the second key is the
+ * link's id. The two-int form of pg_advisory_xact_lock has its own key space, apart from the
+ * single-bigint form, so it cannot collide with a pg_advisory_lock(bigint) taken elsewhere (the
+ * tests use one to hold up the log DELETE). The value is "odlk" in ASCII; ids that differ by a
+ * multiple of 2^31 share a lock, which only makes their removals take turns. Exported for tests.
+ */
+export const LOG_DELETE_LOCK_SPACE = 0x6f646c6b;
+
+/**
+ * Removes every access_log row of a tombstoned link, one batch per transaction, and returns how many
+ * it removed. No batch holds a url_mappings row lock, so redirects never wait for them, and the total
+ * is not bounded by one statement's timeout: a batch that fails keeps the batches committed before
+ * it, and a retry continues from there.
+ *
+ * Each batch first takes a transaction-scoped advisory lock on the link, so two deletes of the same
+ * link (two operators, or a retry while the first run is still going) take turns batch by batch
+ * instead of locking the same log rows in different orders, which could deadlock. The lock is taken
+ * in its own statement, so the DELETE after it starts with a fresh snapshot (READ COMMITTED) that
+ * sees every batch the other delete committed while this one waited. Waiting for it is bounded by
+ * DELETE_TIMEOUTS' lock_timeout, like the DELETE itself. The batch is picked without ORDER BY: with
+ * the lock, no other delete of this link competes for its rows, and the index on
+ * (url_mapping_id, accessed_at) would make `ORDER BY id` sort all of the link's remaining logs for
+ * every batch.
+ *
+ * A batch smaller than LOG_DELETE_BATCH is normally the last one, because a tombstone never gains
+ * log rows and the lock keeps other deletes of this link out. It can also come up short because
+ * something outside this function (a retention job, a manual DELETE) removed some of the rows it had
+ * picked; so before reporting done, a fresh-snapshot EXISTS check in the same transaction confirms
+ * that none is left, and the loop continues otherwise.
+ */
+async function deleteAccessLogs(urlMappingId: string): Promise<number> {
+  let total = 0;
+  for (;;) {
+    const { removed, more } = await db.transaction(async (tx) => {
+      await tx.execute(DELETE_TIMEOUTS);
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(${LOG_DELETE_LOCK_SPACE}::int, (${urlMappingId}::bigint % 2147483648)::int)`,
+      );
+      const { rows } = await tx.execute<{ removed: number }>(sql`
+        WITH gone AS (
+          DELETE FROM access_log
+          WHERE id IN (SELECT id FROM access_log WHERE url_mapping_id = ${urlMappingId} LIMIT ${LOG_DELETE_BATCH})
+          RETURNING 1
+        )
+        SELECT count(*)::int AS removed FROM gone
+      `);
+      const batch = rows[0].removed;
+      if (batch === LOG_DELETE_BATCH) return { removed: batch, more: true };
+      const rest = await tx.execute<{ remaining: boolean }>(
+        sql`SELECT EXISTS (SELECT 1 FROM access_log WHERE url_mapping_id = ${urlMappingId}) AS remaining`,
+      );
+      return { removed: batch, more: rest.rows[0].remaining };
+    });
+    total += removed;
+    if (!more) return total;
+  }
 }
 
 /**
- * Timeouts for the delete transaction. The log DELETE grows with the link's traffic and may need far
- * longer than the pool's statement timeout, which would roll back the whole delete; five minutes
- * still ends a runaway statement. Waiting for a lock keeps a five-second bound, so the delete gives
- * up rather than queue behind a long-held row lock. `set_config(..., true)` is `SET LOCAL`: both
- * revert when the transaction ends, so the connection returns to the pool with its usual timeouts,
- * also behind a transaction-mode pooler.
+ * Timeouts for each log DELETE batch. A batch is usually far quicker than the pool's statement
+ * timeout, but on a slow or busy database a timeout there would fail the delete again on every retry;
+ * five minutes still ends a runaway statement. Waiting for a lock (the advisory lock of a concurrent
+ * delete of the same link, or log rows something else holds) keeps a five-second bound, so a batch
+ * gives up rather than queue. `set_config(..., true)` is `SET LOCAL`: both revert when the
+ * transaction ends, so the connection returns to the pool with its usual timeouts, also behind a
+ * transaction-mode pooler.
  */
 const DELETE_TIMEOUTS = sql`
   SELECT set_config('statement_timeout', '5min', true), set_config('lock_timeout', '5s', true)
@@ -132,7 +210,7 @@ async function mutate(shortCode: string, set: SQL, rule: SQL, ruleFailed: SQL): 
  * ever re-checking the newer row (e.g. an operator disable racing an enable would report
  * "already disabled" and leave the link active). With every condition on the locked `b`, the write
  * and the reason come from the same row version. `ruleFailed` is evaluated against `before` and only
- * for a live row on which `rule` did not hold.
+ * for a live row on which `rule` did not hold. `id` is the locked row's, NULL only for `not_found`.
  */
 function controlStatement(shortCode: string, set: SQL, rule: SQL, ruleFailed: SQL): SQL {
   return sql`
@@ -153,7 +231,7 @@ function controlStatement(shortCode: string, set: SQL, rule: SQL, ruleFailed: SQ
         WHEN (SELECT deleted_at FROM before) IS NOT NULL THEN 'deleted'
         ELSE ${ruleFailed}
       END AS outcome,
-      (SELECT id FROM changed) AS id
+      (SELECT id FROM before) AS id
   `;
 }
 
