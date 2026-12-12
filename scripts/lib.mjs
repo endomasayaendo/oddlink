@@ -138,6 +138,34 @@ export function containerState(name = DB_CONTAINER) {
 }
 
 /**
+ * The lines of `docker port <container> 5432/tcp` output that publish the port on every IPv4
+ * (`0.0.0.0:`) or IPv6 (`[::]:`) interface, i.e. reachable from the LAN. Pure, so it is unit-tested.
+ */
+export function allInterfaceBindings(dockerPortOutput) {
+  return dockerPortOutput
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("0.0.0.0:") || line.startsWith("[::]:"));
+}
+
+/**
+ * Warns if the database container publishes Postgres on every interface: a container created before
+ * docker-compose.yml bound it to 127.0.0.1 keeps its old binding until it is recreated. Stays silent
+ * if `docker port` fails (no Docker, no such container, or the port is not published).
+ */
+export function warnIfDbOnAllInterfaces(name = DB_CONTAINER) {
+  const result = capture("docker", ["port", name, "5432/tcp"]);
+  if (result.code !== 0) return;
+  const bindings = allInterfaceBindings(result.stdout);
+  if (bindings.length === 0) return;
+  warn(
+    `\`${name}\` publishes Postgres on every interface (${bindings.join(", ")}), so the dev database is\n` +
+      "  reachable from your LAN. It was created before the port was bound to 127.0.0.1; recreate it once\n" +
+      "  with `pnpm db:down && pnpm db:up` (the data volume is kept).",
+  );
+}
+
+/**
  * A running process's start time and command line as `ps` reports them, or null if the process
  * does not exist or `ps` is unavailable (Windows). LC_ALL=C keeps the start-time format the same
  * whichever locale the writer and the reader of the record run in.

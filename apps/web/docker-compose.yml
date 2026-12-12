@@ -2,8 +2,14 @@ services:
   db:
     image: postgres:17
     container_name: oddlink-db
+    # Loopback only: without a host address Docker publishes on every interface, which would put this
+    # superuser with its default password on the LAN. `localhost` URLs still connect when localhost
+    # resolves to both ::1 and 127.0.0.1. Changing this does not recreate an existing container, and
+    # `pnpm bootstrap` reuses one as it is; run `pnpm db:down && pnpm db:up` once (the data volume is
+    # kept). The container is shared by every checkout: `pnpm db:up` from one still on an older main
+    # recreates it with the old binding, so every checkout should be on a commit with this change.
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: ${DB_NAME:-oddlink}
       POSTGRES_USER: ${DB_USERNAME:-postgres}
