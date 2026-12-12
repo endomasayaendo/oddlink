@@ -1,5 +1,5 @@
 {
-  "id": "430cfc2b-8f68-493e-9365-4b43c49f2df2",
+  "id": "249d6817-bb65-4e69-afcc-996d03e7ee4c",
   "prevId": "22b82c00-3a13-49f4-8d50-513eb0798fd7",
   "version": "7",
   "dialect": "postgresql",
@@ -240,7 +240,12 @@
       },
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "daily_access_counts_count_positive": {
+          "name": "daily_access_counts_count_positive",
+          "value": "\"daily_access_counts\".\"count\" > 0"
+        }
+      },
       "isRLSEnabled": true
     },
     "public.nouns": {

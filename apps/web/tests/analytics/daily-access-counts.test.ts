@@ -291,6 +291,14 @@ describe("daily_access_counts table", () => {
     // 23503: foreign_key_violation (ON DELETE RESTRICT).
     await expect(db.execute(sql`DELETE FROM url_mappings WHERE id = ${link.id}`)).rejects.toMatchObject({ cause: { code: "23503" } });
   });
+
+  it.each([0, -1])("refuses a count of %i", async (count) => {
+    const link = await insertLink("zero-code");
+    // 23514: check_violation.
+    await expect(db.insert(dailyAccessCounts).values({ urlMappingId: link.id, day: "2026-01-01", count })).rejects.toMatchObject({
+      cause: { code: "23514", constraint: "daily_access_counts_count_positive" },
+    });
+  });
 });
 
 /** Waits until some backend is blocked on a lock held by `blockerPid`. */

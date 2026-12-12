@@ -61,8 +61,8 @@ export const accessLog = pgTable(
  * of access_log.accessed_at in APP_TIME_ZONE. The redirect statement (lib/links/resolve-link.ts)
  * adds 1 in the same statement that writes the log row, and deleteLink removes a link's rows with
  * its logs, so each row equals the count of that link's access_log rows on that day. Rows written
- * under another APP_TIME_ZONE, or before this table existed, are fixed by the rebuild command
- * (lib/analytics/daily-access-counts.ts).
+ * under another APP_TIME_ZONE, or missing for clicks from before this table existed, are fixed by
+ * the rebuild command (lib/analytics/daily-access-counts.ts).
  */
 export const dailyAccessCounts = pgTable(
   "daily_access_counts",
@@ -74,8 +74,12 @@ export const dailyAccessCounts = pgTable(
     day: date({ mode: "string" }).notNull(),
     count: bigint({ mode: "number" }).notNull(),
   },
-  // The primary key leads with url_mapping_id, so it also serves per-link reads, deletes and FK checks.
-  (t) => [primaryKey({ columns: [t.urlMappingId, t.day] })],
+  (t) => [
+    // Leads with url_mapping_id, so it also serves per-link reads, deletes and FK checks.
+    primaryKey({ columns: [t.urlMappingId, t.day] }),
+    // A day without clicks has no row; nothing ever writes 0 or a negative count.
+    check("daily_access_counts_count_positive", sql`${t.count} > 0`),
+  ],
 ).enableRLS();
 
 const wordTable = (name: string) =>
