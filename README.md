@@ -84,6 +84,8 @@ pnpm dev                                 # http://localhost:3000
 
 If the port is taken, or `pnpm db:up` complains that the name `oddlink-db` is in use, another checkout's database container is probably already running on `localhost:5432`; `pnpm bootstrap` simply reuses it.
 
+Postgres is published on `127.0.0.1:5432` only, so other machines on your network cannot reach it (it runs as a superuser with the default password from `.env.example`). The default `localhost` URLs still work: Node tries `127.0.0.1` too when `localhost` resolves to `::1` first. A container created before this setting (when the port was published on every interface) keeps its old port binding, because changing `ports` does not recreate it; run `pnpm db:down && pnpm db:up` once to recreate it (the data volume is kept; other checkouts and worktrees lose Postgres until it is back up).
+
 ---
 
 ## Routes
@@ -210,7 +212,7 @@ Run from the repository root; Turborepo runs each task in every package that def
 | `pnpm dev` / `build` / `start` | Next.js dev server / production build / production server |
 | `pnpm lint` / `typecheck` | Lint (fails on warnings; covers every package and `scripts/`) / type check |
 | `pnpm test` | Run tests (needs `db:up`; creates `oddlink_test` automatically) |
-| `pnpm test:scripts` | Test `scripts/stop.mjs` (also run by `pnpm verify` and CI). The Docker tests use their own throwaway container, never `oddlink-db`, and are skipped if Docker is not running |
+| `pnpm test:scripts` | Test `scripts/stop.mjs` and check that `apps/web/docker-compose.yml` publishes Postgres on `127.0.0.1` only (also run by `pnpm verify` and CI). The Docker tests use their own throwaway container, never `oddlink-db`, and are skipped if Docker is not running |
 | `pnpm db:up` / `db:down` | Create and start Postgres / remove the container (the data volume is kept) |
 | `pnpm db:generate` | Generate a migration after changing `apps/web/lib/db/schema.ts` |
 | `pnpm db:migrate` | Apply migrations |

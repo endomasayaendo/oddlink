@@ -2,8 +2,11 @@ services:
   db:
     image: postgres:17
     container_name: oddlink-db
+    # Loopback only: without a host address Docker publishes on every interface, which would put this
+    # superuser with its default password on the LAN. Changing this does not recreate an existing
+    # container; run `pnpm db:down && pnpm db:up` (the data volume is kept).
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: ${DB_NAME:-oddlink}
       POSTGRES_USER: ${DB_USERNAME:-postgres}
