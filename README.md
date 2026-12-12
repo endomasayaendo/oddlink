@@ -93,9 +93,9 @@ If the port is taken, or `pnpm db:up` complains that the name `oddlink-db` is in
 | `/` | Shorten a URL (Server Action) and see your recent links (stored in `localStorage`). Before the page hydrates (or without JavaScript) the form is a plain `POST /` and the page comes back with the result |
 | `POST /api/issue` | Shorten a URL from anywhere else (see below) |
 | `GET /api/health` | Health check: runs `SELECT 1` against the database (see below) |
-| `GET /{shortCode}` | Handled in `proxy.ts`: counts and logs the access in one SQL statement, then `302`s to the original URL (`503` if that write fails). Browser prefetches (`Sec-Purpose` or legacy `Purpose` carrying the `prefetch` token) and known bots (Next.js `userAgent().isBot`, e.g. Slackbot, Googlebot, facebookexternalhit) get the same `302` without being counted or logged, as does `HEAD`. Unknown or expired codes get a real `404`; disabled or deleted links get `410 Gone` (a static page, `no-store`, `noindex`, never the destination) |
+| `GET /{shortCode}` | Handled in `proxy.ts`: counts and logs the access and adds it to the link's daily count in one SQL statement, then `302`s to the original URL (`503` if that write fails). Browser prefetches (`Sec-Purpose` or legacy `Purpose` carrying the `prefetch` token) and known bots (Next.js `userAgent().isBot`, e.g. Slackbot, Googlebot, facebookexternalhit) get the same `302` without being counted or logged, as does `HEAD`. Unknown or expired codes get a real `404`; disabled or deleted links get `410 Gone` (a static page, `no-store`, `noindex`, never the destination) |
 | `GET /{shortCode}+` | Preview page (rewritten to `/preview/{shortCode}`): shows the destination host and full address, created / expires dates and total clicks, and a "Continue" button that goes through the short link itself. Viewing it never counts as a click. Unknown, unusable or malformed codes get a real `404`; disabled or deleted links get `410 Gone`; expired links get a page with an "Expired" banner and no button. `no-store`, `noindex`. A transparency feature for the person holding the link, not an abuse filter |
-| `/analytics/{shortCode}` | Total clicks, created / expires dates, and daily clicks. `proxy.ts` checks the code first so unknown codes get a real `404` and disabled or deleted ones `410 Gone` |
+| `/analytics/{shortCode}` | Total clicks, created / expires dates, and daily clicks (read from per-day counts, not the access log). `proxy.ts` checks the code first so unknown codes get a real `404` and disabled or deleted ones `410 Gone` |
 
 Short links (`/{shortCode}` and `/{shortCode}+`) answer only `GET`, `HEAD` and `OPTIONS`; any other method gets `405` with `Allow: GET, HEAD, OPTIONS`, and is never counted as a click.
 
@@ -185,7 +185,7 @@ oddlink/
 │       │   └── db/                   Drizzle schema and client
 │       ├── ui/                       app-specific components, by feature
 │       ├── drizzle/                  SQL migrations (schema + seed words)
-│       ├── scripts/                  operator CLI (link:disable / link:enable / link:delete, run with tsx)
+│       ├── scripts/                  operator CLI (link:disable / link:enable / link:delete, analytics:rebuild, run with tsx)
 │       └── tests/                    integration tests, by feature
 └── packages/
     ├── ui/                           @oddlink/ui: ErrorMessage, useCopy, charts
@@ -215,6 +215,7 @@ Run from the repository root; Turborepo runs each task in every package that def
 | `pnpm db:generate` | Generate a migration after changing `apps/web/lib/db/schema.ts` |
 | `pnpm db:migrate` | Apply migrations |
 | `pnpm --filter web link:disable` / `link:enable` / `link:delete` `<code>` | Operator commands (see [Operator commands](#operator-commands)) |
+| `pnpm --filter web analytics:rebuild` | Rebuild the daily click counts from the access log (see [Rebuilding daily click counts](#rebuilding-daily-click-counts)) |
 
 CI (GitHub Actions) runs lint, typecheck, the script tests (`pnpm test:scripts`), a check that the committed migrations match `schema.ts`, build, a smoke test of the production server (`scripts/ci-smoke.mjs`) and test on every pull request and push to `main`.
 
@@ -229,7 +230,7 @@ pnpm --filter web link:delete <code>          # irreversible: asks you to type t
 pnpm --filter web link:delete --yes <code>    # skip the prompt (required when not in a terminal)
 ```
 
-`<code>` is a short code (`golden-clock-whispers`) or a pasted short link (`http://localhost:3000/golden-clock-whispers`, its `+` preview link, or its `/analytics/…` or `/preview/…` page); any other path is rejected, and the host is not checked, so a pasted production link still acts on whichever database `DATABASE_URL` points to. Delete keeps the row as a tombstone so the phrase is never issued again, clears its URL and count, and removes its access logs; it cannot be undone. Without a terminal and without `--yes`, delete refuses.
+`<code>` is a short code (`golden-clock-whispers`) or a pasted short link (`http://localhost:3000/golden-clock-whispers`, its `+` preview link, or its `/analytics/…` or `/preview/…` page); any other path is rejected, and the host is not checked, so a pasted production link still acts on whichever database `DATABASE_URL` points to. Delete keeps the row as a tombstone so the phrase is never issued again, clears its URL and count, and removes its access logs and daily click counts; it cannot be undone. Without a terminal and without `--yes`, delete refuses.
 
 Each run prints one line (`disabled: <code>`, `already disabled: <code>`, `not found: <code>`, …) and never the destination URL or connection details. Exit codes: `0` done or already in that state, `1` not found / deleted / not allowed / confirmation mismatch / database error, `2` usage error (including a refused delete or a missing `DATABASE_URL`). `pnpm --filter` reports every failure as `1`; a script that needs the exact code can run `pnpm -C apps/web link:disable <code>` instead.
 
@@ -244,6 +245,20 @@ unset DATABASE_URL
 These commands use the app's connection code, so for a TLS database also export `DATABASE_CA_CERT` (for example `export DATABASE_CA_CERT="$(cat ca.pem)"`); without it they refuse a database on another machine, and a URL with `sslmode` is rejected.
 
 `DATABASE_URL=postgres://… pnpm --filter web link:disable <code>` also works, but leaves the credentials in your shell history unless your shell skips commands that start with a space (zsh `setopt HIST_IGNORE_SPACE`, bash `HISTCONTROL=ignorespace`) and you prefix one. Never put production credentials in `apps/web/.env` of a working copy.
+
+### Rebuilding daily click counts
+
+The analytics graph reads `daily_access_counts` (clicks per link per day), never `access_log`. Each counted redirect adds 1 to its day in the same SQL statement that writes its log row, with the day cut at midnight in `APP_TIME_ZONE`, and deleting a link removes its daily counts with its logs. A migration cannot know the deployment's `APP_TIME_ZONE`, so the one that adds the table leaves it empty. Rebuild it from `access_log`:
+
+```bash
+pnpm --filter web analytics:rebuild    # prints: rebuilt daily_access_counts in <zone>: <n> link-days, <n> clicks
+```
+
+- **Run it once right after deploying the migration that adds the table**, and again **after changing `APP_TIME_ZONE`** (counts already in the table keep the old day boundaries until then). Until the first run, links show no daily clicks for accesses from before the deploy. Running it again at any time is harmless: it replaces the whole table with what `access_log` says.
+- **`APP_TIME_ZONE` must be set explicitly** to the deployment's value (in the shell, or `apps/web/.env`, like `DATABASE_URL`); the command refuses to run without it instead of falling back to the app's default. Point it at production the same way as the commands above.
+- **It is safe while the app serves traffic**, but counted redirects (`GET` clicks, not `HEAD`, prefetches or bots) wait while it runs: in one transaction it locks the table (`LOCK TABLE … IN EXCLUSIVE MODE`), deletes every row and inserts `access_log` grouped by link and day. A redirect that started first finishes before the lock is granted and is in the rebuilt counts; one that comes later waits and adds its click after the commit, so nothing is counted twice or lost. A redirect that waits longer than its 5-second statement timeout fails with `503`, so the lock should be held for less than that. How long it takes grows with the size of `access_log`; with a large log, run it when traffic is low. `link:disable` / `link:enable` of a link with logs and `link:delete` also wait for it, and fail after 5 seconds. The analytics page keeps showing the previous counts until it commits.
+- If the table cannot be locked within 1 second (for example while a `link:delete` with many logs runs), it gives up so that it does not hold redirects up, prints `error: daily_access_counts is in use, nothing changed; run it again (55P03)` and exits `1`; run it again. The statement itself may run for up to 5 minutes.
+- Exit codes: `0` rebuilt, `1` database error (nothing changed), `2` usage error or missing `DATABASE_URL` / `APP_TIME_ZONE`.
 
 ---
 
@@ -271,7 +286,7 @@ Set in `apps/web/.env`, or in the shell (`turbo.json` passes these through to th
 | `ISSUE_RATE_LIMIT_MAX` | dev-only value | In production | Links one client may issue per window (positive integer) |
 | `ISSUE_RATE_LIMIT_WINDOW_SECONDS` | dev-only value | In production | Rate-limit window length in seconds (positive integer) |
 | `ALLOW_LOCAL_PRODUCTION` | — | No | `1` lets a production build run on your machine with local `BASE_URL` / `DATABASE_URL` (see below). An error on Vercel; never set it in a deploy environment |
-| `APP_TIME_ZONE` | `Asia/Tokyo` | No | IANA time zone name (e.g. `Asia/Tokyo`, `UTC`) for daily click counts and dates; offsets like `+09:00` are rejected |
+| `APP_TIME_ZONE` | `Asia/Tokyo` | No | IANA time zone name (e.g. `Asia/Tokyo`, `UTC`) for daily click counts and dates; offsets like `+09:00` are rejected. After changing it, run [`analytics:rebuild`](#rebuilding-daily-click-counts) |
 | `TEST_DATABASE_URL` | — | For `pnpm test` | Database used by the tests (not read by the app). The tests truncate its tables, so they refuse to run unless the database name ends in `_test` or `_test_<suffix>` (e.g. `oddlink_test`, `oddlink_test_97`) |
 | `TEST_CLOCK_START` | — | No | Tests only: an ISO 8601 instant (e.g. `2028-02-29T14:59:59.99Z`) at which every test starts, on both the JS clock and the database `now()`, to check that tests pass just before a minute, day or leap-day boundary |
 | `DB_NAME` / `DB_USERNAME` / `DB_PASSWORD` | `oddlink` / `postgres` / `postgres` | No | Used by `apps/web/docker-compose.yml` |
