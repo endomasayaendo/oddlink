@@ -29,11 +29,16 @@ const BROWSER_USER_AGENT =
 
 // What every response carries in a production build (apps/web/lib/http/security-headers.ts, applied
 // in next.config.ts), including the 302s, 404s, 410s, 405s and 204s the proxy returns itself.
-// HSTS is sent whenever NODE_ENV is "production", which it always is for `next build`/`next start`.
+// The headers are baked in at build time: `next build` writes what headers() returns into the
+// routes manifest, and headers() adds HSTS only when NODE_ENV is "production". `next build`
+// defaults NODE_ENV to that, and CI sets no NODE_ENV, so the build this checks has HSTS.
 const SECURITY_HEADERS = {
   // The production policy: it starts with default-src, and only development adds 'unsafe-eval'.
   "content-security-policy": /^default-src 'self'(?!.*'unsafe-eval')/,
   "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "x-frame-options": "DENY",
+  "permissions-policy": "camera=(), microphone=(), geolocation=(), browsing-topics=()",
   "strict-transport-security": /^max-age=[1-9]\d*/,
 };
 
@@ -48,7 +53,18 @@ const GONE_RESPONSE = {
     "cache-control": /(^|[\s,])no-store($|[\s,])/,
     "x-robots-tag": /(^|[\s,])noindex($|[\s,])/,
   },
+  // The message alone doesn't prove the HTML rendered: the page's RSC payload, inlined in a script,
+  // carries it too. The <title> is only in the rendered HTML head.
   body: ["<title>Link gone - OddLink</title>", "This link was disabled because it was reported or flagged as unsafe."],
+};
+
+// The prerendered page itself (apps/web/app/gone/disabled-flagged), the one serveGone() fetches from
+// BASE_URL. Its path has two segments, so the proxy never sees it and it answers 200.
+const GONE_PAGE_PATH = "/gone/disabled-flagged";
+const GONE_PAGE_RESPONSE = {
+  status: 200,
+  headers: { "content-type": GONE_RESPONSE.headers["content-type"] },
+  body: GONE_RESPONSE.body,
 };
 
 const databaseUrl = process.env.SMOKE_DATABASE_URL;
@@ -93,6 +109,9 @@ await expectResponse("unknown code", `/${UNKNOWN_CODE}`, { status: 404 });
 await expectResponse("preview page", `/${ACTIVE_CODE}+`, { status: 200 });
 await expectResponse("analytics page", `/analytics/${ACTIVE_CODE}`, { status: 200 });
 await expectResponse("analytics for an unknown code", `/analytics/${UNKNOWN_CODE}`, { status: 404 });
+// Checked on its own first, so a broken page fails here rather than as a plain-text 410 below, and
+// so serveGone()'s first fetch of it doesn't wait on a cold render.
+await expectResponse("gone page", GONE_PAGE_PATH, GONE_PAGE_RESPONSE);
 await expectResponse("disabled code is gone", `/${DISABLED_CODE}`, GONE_RESPONSE);
 await expectResponse("preview for a disabled code is gone", `/${DISABLED_CODE}+`, GONE_RESPONSE);
 // A disabled link keeps its analytics page, which shows that it is disabled.
@@ -249,7 +268,7 @@ async function expectResponse(name, path, expected) {
   for (const [header, want] of Object.entries({ ...SECURITY_HEADERS, ...expected.headers })) {
     const value = res.headers.get(header);
     if (value === null) problems.push(`no ${header} header`);
-    else if (!headerMatches(value, want)) problems.push(`${header} ${JSON.stringify(value)}, expected ${describe(want)}`);
+    else if (!headerMatches(value, want)) problems.push(`${header} ${JSON.stringify(value)}, expected ${describeExpectation(want)}`);
   }
   for (const text of expected.body ?? []) {
     if (!body.includes(text)) {
@@ -266,7 +285,7 @@ function headerMatches(value, want) {
   return typeof want === "string" ? value === want : want.test(value);
 }
 
-function describe(want) {
+function describeExpectation(want) {
   return typeof want === "string" ? JSON.stringify(want) : `to match ${want}`;
 }
 
