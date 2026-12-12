@@ -244,7 +244,7 @@ const positiveIntValue = z
       .max(INT4_MAX - 1, { error: "is too large" }),
   );
 
-type SchemaContext = { onVercel: boolean; allowLocal: boolean; caOptional: boolean };
+export type SchemaContext = { onVercel: boolean; allowLocal: boolean; caOptional: boolean };
 
 function buildSchema(mode: EnvMode, { onVercel, allowLocal, caOptional }: SchemaContext) {
   const baseUrl =
@@ -325,13 +325,23 @@ function buildSchema(mode: EnvMode, { onVercel, allowLocal, caOptional }: Schema
 }
 
 /**
- * Every variable the app reads through this module, in schema order. The keys do not depend on the
- * mode or context, so any schema gives the same list. tests/env-manifest.test.ts checks that
- * turbo.json, .env.example, the README and vitest.config.mts list each of them.
+ * The variables a schema built for `mode` and `context` reads, in schema order. The keys are meant
+ * not to depend on either (only the rules for each value do); tests/env-manifest.test.ts checks
+ * that every combination gives the same list.
  */
-export const ENV_VARIABLE_NAMES: readonly string[] = Object.keys(
-  buildSchema("lenient", { onVercel: false, allowLocal: false, caOptional: false }).shape,
-);
+export function envVariableNames(
+  mode: EnvMode,
+  context: SchemaContext = { onVercel: false, allowLocal: false, caOptional: false },
+): string[] {
+  return Object.keys(buildSchema(mode, context).shape);
+}
+
+/**
+ * Every variable the app reads through this module, in schema order, taken from the strictest
+ * (`runtime`) schema. tests/env-manifest.test.ts checks that turbo.json, .env.example, the README
+ * and vitest.config.mts list each of them.
+ */
+export const ENV_VARIABLE_NAMES: readonly string[] = envVariableNames("runtime");
 
 /**
  * Validates the environment and throws one Error listing every problem. Messages are built from

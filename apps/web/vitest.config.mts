@@ -26,6 +26,8 @@ export default defineConfig({
     env: {
       DATABASE_URL: withTestClock(process.env.TEST_DATABASE_URL)!,
       // The local test database takes plain TCP, whatever a developer's .env sets for the dev one.
+      // So TEST_DATABASE_URL must point to a database on this machine without TLS: env.ts refuses a
+      // remote database without DATABASE_CA_CERT.
       DATABASE_CA_CERT: "",
       // Unset even if a developer uncommented it in .env; the tests that need it stub it.
       ALLOW_LOCAL_PRODUCTION: "",
