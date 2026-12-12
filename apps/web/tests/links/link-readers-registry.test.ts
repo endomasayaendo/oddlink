@@ -25,6 +25,7 @@ const EXEMPT: Record<string, string> = {
   "lib/links/link-state.ts": "defines the state; getLinkState backs `proxy /c` misses and `proxy /analytics/c`",
   "lib/links/issue-link.ts": "only INSERTs new (active) rows and never reads state",
   "lib/links/link-control.ts": "the only writer of state (disable, enable, tombstone); rules pinned by link-control.test.ts",
+  "lib/analytics/daily-access-counts.ts": "the daily-counts rebuild: pages through ids and locks one link's row at a time; uses linkState only to give tombstones no daily rows",
 };
 
 function sourceFiles(path: string): string[] {

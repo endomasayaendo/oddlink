@@ -11,7 +11,7 @@ import { accessLog } from "@/lib/db/schema";
  */
 export async function insertAccessLogs(values: (typeof accessLog.$inferInsert)[]) {
   await db.insert(accessLog).values(values);
-  await rebuildDailyAccessCounts();
+  expect((await rebuildDailyAccessCounts()).skipped).toEqual([]);
 }
 
 type DailyRow = { url_mapping_id: string; day: string; count: string };
@@ -24,20 +24,22 @@ export async function dailyRows(): Promise<DailyRow[]> {
   return rows;
 }
 
-/** access_log grouped the way daily_access_counts must hold it: per link and day in Asia/Tokyo. */
-export async function logsByDay(): Promise<DailyRow[]> {
-  // The tests run with APP_TIME_ZONE=Asia/Tokyo (vitest.config.mts); written out here on purpose,
-  // so this does not share the expression under test.
+/**
+ * access_log grouped the way daily_access_counts must hold it: per link and day in `zone`. The tests
+ * run with APP_TIME_ZONE=Asia/Tokyo (vitest.config.mts); the zone is written out here on purpose, so
+ * this does not share the expression under test.
+ */
+export async function logsByDay(zone = "Asia/Tokyo"): Promise<DailyRow[]> {
   const { rows } = await db.execute<DailyRow>(sql`
-    SELECT url_mapping_id::text, to_char((accessed_at AT TIME ZONE 'Asia/Tokyo')::date, 'YYYY-MM-DD') AS day, count(*)::text
+    SELECT url_mapping_id::text, to_char((accessed_at AT TIME ZONE ${zone})::date, 'YYYY-MM-DD') AS day, count(*)::text
     FROM access_log GROUP BY 1, 2 ORDER BY 1, 2
   `);
   return rows;
 }
 
-/** Asserts that daily_access_counts holds exactly access_log grouped by link and day. */
-export async function expectDailyCountsMatchLogs() {
-  expect(await dailyRows()).toEqual(await logsByDay());
+/** Asserts that daily_access_counts holds exactly access_log grouped by link and day in `zone`. */
+export async function expectDailyCountsMatchLogs(zone = "Asia/Tokyo") {
+  expect(await dailyRows()).toEqual(await logsByDay(zone));
 }
 
 /**

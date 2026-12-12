@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Client } from "pg";
 import { afterEach, describe, expect, it } from "vitest";
-import { rebuildDailyAccessCounts } from "@/lib/analytics/daily-access-counts";
+import { rebuildDailyAccessCounts, type RebuildResult } from "@/lib/analytics/daily-access-counts";
 import { getAnalytics } from "@/lib/analytics/get-analytics";
 import { db } from "@/lib/db";
 import { accessLog, dailyAccessCounts, urlMappings } from "@/lib/db/schema";
@@ -27,6 +27,16 @@ const dailyOf = async (shortCode: string) => {
   if (analytics?.state !== "active") throw new Error(`unexpected ${analytics?.state}`);
   return analytics.dailyAccess;
 };
+
+const rebuilt = (links: number, days: number, clicks: number): RebuildResult => ({ links, days, clicks, skipped: [] });
+
+const totalClicks = async () => {
+  const [{ count }] = await db.select({ count: sql<number>`coalesce(sum(${dailyAccessCounts.count}), 0)::int` }).from(dailyAccessCounts);
+  return count;
+};
+
+// Long before any clock a test may start at (TEST_CLOCK_START), so always in the history step.
+const OLD_ACCESS = new Date("2020-01-01T03:00:00Z");
 
 describe("redirect daily counts", () => {
   it("adds each click to its day in APP_TIME_ZONE, splitting at midnight there", async () => {
@@ -65,30 +75,20 @@ describe("redirect daily counts", () => {
 
   it("loses no click when many redirects to one link run at once", async () => {
     const link = await insertLink("hot-code");
-    // More connections than the pool has, so many statements really contend for the same rows.
-    const clients = await Promise.all(
-      Array.from({ length: 8 }, async () => {
-        const client = new Client({ connectionString: process.env.DATABASE_URL });
-        await client.connect();
-        return client;
+    // Own connections, more than the pool has, so many statements really contend for the same rows.
+    const clients = await Promise.all(Array.from({ length: 8 }, () => connect()));
+    await Promise.all(
+      clients.map(async (client) => {
+        const own = drizzle(client);
+        for (let i = 0; i < 10; i++) await own.execute(redirectStatement("hot-code"));
       }),
     );
-    try {
-      await Promise.all(
-        clients.map(async (client) => {
-          const own = drizzle(client);
-          for (let i = 0; i < 10; i++) await own.execute(redirectStatement("hot-code"));
-        }),
-      );
-    } finally {
-      await Promise.all(clients.map((client) => client.end()));
-    }
 
     await expectDailyCountsMatchLogs();
     // One day, or two if the run crossed midnight in Tokyo.
     const rows = await dailyRows();
     expect(rows.every((row) => row.url_mapping_id === String(link.id))).toBe(true);
-    expect(rows.reduce((sum, row) => sum + Number(row.count), 0)).toBe(80);
+    expect(await totalClicks()).toBe(80);
     const [{ accessCount }] = await db.select({ accessCount: urlMappings.accessCount }).from(urlMappings);
     expect(accessCount).toBe(80);
   });
@@ -133,8 +133,10 @@ describe("rebuildDailyAccessCounts", () => {
       { urlMappingId: a.id, day: "2025-06-01", count: 3 },
       { urlMappingId: c.id, day: "2026-01-01", count: 5 },
     ]);
+    // A link with no rows at all is not visited.
+    await insertLink("rebuild-d");
 
-    expect(await rebuildDailyAccessCounts()).toEqual({ days: 3, clicks: 4 });
+    expect(await rebuildDailyAccessCounts()).toEqual(rebuilt(3, 3, 4));
     const expected = [
       { url_mapping_id: String(a.id), day: "2026-01-01", count: "1" },
       { url_mapping_id: String(a.id), day: "2026-01-02", count: "2" },
@@ -143,136 +145,280 @@ describe("rebuildDailyAccessCounts", () => {
     expect(await dailyRows()).toEqual(expected);
     expect(await logsByDay()).toEqual(expected);
 
-    expect(await rebuildDailyAccessCounts()).toEqual({ days: 3, clicks: 4 });
+    // rebuild-c has no rows left, so it is no longer visited.
+    expect(await rebuildDailyAccessCounts()).toEqual(rebuilt(2, 3, 4));
     expect(await dailyRows()).toEqual(expected);
   });
 
-  it("empties the table when there are no logs", async () => {
+  it("empties a link's counts when it has no logs", async () => {
     const link = await insertLink("empty-code");
     await db.insert(dailyAccessCounts).values({ urlMappingId: link.id, day: "2026-01-01", count: 1 });
-    expect(await rebuildDailyAccessCounts()).toEqual({ days: 0, clicks: 0 });
+    expect(await rebuildDailyAccessCounts()).toEqual(rebuilt(1, 0, 0));
     expect(await dailyRows()).toEqual([]);
   });
 
-  it("counts a redirect that committed while the rebuild waited for its lock exactly once", async () => {
-    const link = await insertLink("racing-code");
-    await insertAccessLogs([{ urlMappingId: link.id, accessedAt: new Date("2026-01-01T01:00:00Z") }]);
-    // The redirect below lands on another day than the existing log.
-    await freezeDbClock("2026-02-01T03:00:00Z");
-    const client = new Client({ connectionString: process.env.DATABASE_URL });
-    await client.connect();
-    try {
-      const redirect = drizzle(client);
-      await redirect.execute(sql`BEGIN`);
-      expect((await redirect.execute(redirectStatement("racing-code"))).rows).toHaveLength(1);
+  it("removes every daily row of a tombstone and rebuilds none", async () => {
+    const link = await insertLink("tombstone-code");
+    await insertLink("live-code");
+    await resolveShortCode("live-code");
+    // Left behind by hand: deleteLink itself never leaves daily rows or logs.
+    await db.insert(dailyAccessCounts).values({ urlMappingId: link.id, day: "2026-01-01", count: 2 });
+    await db.execute(sql`
+      UPDATE url_mappings SET original_url = NULL, access_count = 0, deleted_at = now(), deleted_by = 'operator'
+      WHERE id = ${link.id}
+    `);
 
-      const rebuilding = rebuildDailyAccessCounts();
-      await waitForLockWait(await backendPid(client));
-      // The redirect's log row and its +1 commit only now, after the rebuild asked for the lock.
-      await redirect.execute(sql`COMMIT`);
-      expect(await rebuilding).toEqual({ days: 2, clicks: 2 });
-    } finally {
-      await client.end();
+    expect(await rebuildDailyAccessCounts()).toEqual(rebuilt(1, 1, 1));
+    await expectDailyCountsMatchLogs();
+    expect((await dailyRows()).map((row) => row.url_mapping_id)).not.toContain(String(link.id));
+  });
+
+  it("pages through every link, skipping the ones without rows", async () => {
+    const links = [];
+    for (let i = 0; i < 7; i++) links.push(await insertLink(`paged-code-${i}`));
+    await insertAccessLogs(
+      links
+        .filter((_, i) => i % 3 !== 1)
+        .map((link, i) => ({ urlMappingId: link.id, accessedAt: new Date(Date.UTC(2026, 0, 1 + i, 3)) })),
+    );
+    await db.delete(dailyAccessCounts);
+
+    // Pages of 2 and 3 end inside and exactly at the last link.
+    for (const batchSize of [2, 3, 7, 100]) {
+      expect(await rebuildDailyAccessCounts({ batchSize })).toEqual(rebuilt(5, 5, 5));
+      await expectDailyCountsMatchLogs();
     }
+  });
+
+  it("splits a link at yesterday in APP_TIME_ZONE without losing or doubling a day", async () => {
+    const link = await insertLink("split-code");
+    // Today is Feb 10 in Tokyo, so the history step takes the days up to Feb 8 and the recent step
+    // Feb 9 on.
+    await freezeDbClock("2026-02-10T03:00:00Z");
+    await db.insert(accessLog).values(
+      [
+        "2026-01-01T03:00:00Z",
+        "2026-02-08T14:59:59.999Z", // Feb 8, 23:59:59.999 in Tokyo: the last instant of the history step
+        "2026-02-08T15:00:00Z", // Feb 9, 00:00 in Tokyo: the first of the recent step
+        "2026-02-09T10:00:00Z",
+        "2026-02-10T01:00:00Z",
+        "2026-02-12T01:00:00Z", // ahead of the clock, still counted
+      ].map((at) => ({ urlMappingId: link.id, accessedAt: new Date(at) })),
+    );
+    // Stale rows on both sides of the cutoff, including days with no logs.
+    await db.insert(dailyAccessCounts).values([
+      { urlMappingId: link.id, day: "2026-01-01", count: 9 },
+      { urlMappingId: link.id, day: "2026-02-07", count: 9 },
+      { urlMappingId: link.id, day: "2026-02-09", count: 9 },
+      { urlMappingId: link.id, day: "2026-02-11", count: 9 },
+    ]);
+
+    expect(await rebuildDailyAccessCounts()).toEqual(rebuilt(1, 5, 6));
+    await expectDailyCountsMatchLogs();
+    expect((await dailyRows()).map((row) => `${row.day}:${row.count}`)).toEqual([
+      "2026-01-01:1",
+      "2026-02-08:1",
+      "2026-02-09:2",
+      "2026-02-10:1",
+      "2026-02-12:1",
+    ]);
+  });
+
+  it("skips a link whose row stays locked, rebuilds the others, and a rerun fixes it", async () => {
+    const held = await insertLink("held-code");
+    const free = await insertLink("free-code");
+    await db.insert(accessLog).values([
+      { urlMappingId: held.id, accessedAt: new Date("2026-01-01T03:00:00Z") },
+      { urlMappingId: free.id, accessedAt: new Date("2026-01-01T03:00:00Z") },
+    ]);
+    // A transaction holding the row FOR UPDATE for long, as a deleteLink with many logs does.
+    const holder = await connect();
+    await holder.query("BEGIN");
+    await holder.query("SELECT 1 FROM url_mappings WHERE id = $1 FOR UPDATE", [held.id]);
+
+    const started = Date.now();
+    expect(await rebuildDailyAccessCounts({ attempts: 2, retryDelayMs: 10 })).toEqual({
+      links: 1,
+      days: 1,
+      clicks: 1,
+      // 55P03: lock_not_available (the 1-second lock timeout, on both attempts).
+      skipped: [{ shortCode: "held-code", code: "55P03" }],
+    });
+    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(await dailyRows()).toEqual([{ url_mapping_id: String(free.id), day: "2026-01-01", count: "1" }]);
+
+    await holder.query("ROLLBACK");
+    expect(await rebuildDailyAccessCounts()).toEqual(rebuilt(2, 2, 2));
     await expectDailyCountsMatchLogs();
   });
 
+  /*
+   * Concurrency. These tests rely on: a trigger that sleeps in one kind of DELETE making a step of
+   * the rebuild (or deleteLink) slow, while the transaction holds its row lock; pg_stat_activity
+   * showing the backend running that statement (found by the statement's text) and who is blocked
+   * by whom; and the sleeps being shorter than the lock and statement timeouts involved (1 s lock
+   * timeout and 1.5 s statement timeout in the rebuild's recent step, 5 s in deleteLink). Redirects
+   * run on connections of their own, and the rebuild, deleteLink and the polling helpers use at most
+   * three pool connections at a time, so nothing depends on the pool's size. Every promise a test
+   * starts goes through `started`, so a test that fails part way (a helper giving up, say) still
+   * waits for it before the triggers are dropped, and its rejection is never unhandled.
+   */
   describe("racing redirects and deleteLink", () => {
+    const pending: Promise<unknown>[] = [];
+    const started = <T>(promise: Promise<T>): Promise<T> => {
+      pending.push(promise.catch(() => {}));
+      return promise;
+    };
+
     afterEach(async () => {
+      await Promise.allSettled(pending.splice(0));
       for (const table of ["daily_access_counts", "access_log"]) {
         await db.execute(sql.raw(`DROP TRIGGER IF EXISTS slow_delete ON ${table}`));
       }
       await db.execute(sql`DROP FUNCTION IF EXISTS slow_delete()`);
     });
 
-    /** Makes every DELETE on `table` take half a second. */
-    async function slowDeletes(table: "daily_access_counts" | "access_log") {
-      await db.execute(sql`
-        CREATE OR REPLACE FUNCTION slow_delete() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN PERFORM pg_sleep(0.5); RETURN NULL; END $$
-      `);
+    // The statements as pg_stat_activity shows them (drizzle sends $n placeholders).
+    const HISTORY_DELETE = "DELETE FROM daily_access_counts WHERE url_mapping_id = $1 AND day < ";
+    const RECENT_DELETE = "DELETE FROM daily_access_counts WHERE url_mapping_id = $1 AND day >= ";
+    const LOG_DELETE = "DELETE FROM access_log WHERE url_mapping_id = $1";
+
+    /** Makes each DELETE on `table` whose statement starts with `prefix` sleep for `seconds`. */
+    async function slowDeletes(table: "daily_access_counts" | "access_log", prefix: string, seconds: number) {
+      const literal = `'${prefix.replaceAll("'", "''")}'`;
+      await db.execute(
+        sql.raw(`
+          CREATE OR REPLACE FUNCTION slow_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF starts_with(ltrim(current_query()), ${literal}) THEN PERFORM pg_sleep(${Number(seconds)}); END IF;
+            RETURN NULL;
+          END $$
+        `),
+      );
       await db.execute(sql.raw(`CREATE TRIGGER slow_delete BEFORE DELETE ON ${table} FOR EACH STATEMENT EXECUTE FUNCTION slow_delete()`));
     }
 
-    it("makes redirects wait while it holds the lock, then counts each of them once", async () => {
-      const link = await insertLink("waiting-code");
-      await insertAccessLogs([{ urlMappingId: link.id, accessedAt: new Date("2026-01-01T01:00:00Z") }]);
-      // The rebuild's DELETE runs with the table locked.
-      await slowDeletes("daily_access_counts");
+    /** One redirect on a connection of its own; 1 when it counted. */
+    async function redirectOwn(shortCode: string): Promise<number> {
+      const { rows } = await drizzle(await connect()).execute(redirectStatement(shortCode));
+      return rows.length;
+    }
 
-      const rebuilding = rebuildDailyAccessCounts();
-      const rebuildPid = await pidRunning("DELETE FROM daily_access_counts");
-      const redirects = Array.from({ length: 3 }, () => resolveShortCode("waiting-code"));
-      await waitForLockWait(rebuildPid);
+    it("counts a redirect that committed while the recent step waited for the row exactly once", async () => {
+      const link = await insertLink("racing-code");
+      await db.insert(accessLog).values({ urlMappingId: link.id, accessedAt: new Date("2026-01-01T01:00:00Z") });
+      // The redirect below lands on today, in the recent step; the older log is in the history step.
+      await freezeDbClock("2026-02-01T03:00:00Z");
+      const client = await connect();
+      const redirect = drizzle(client);
+      await redirect.execute(sql`BEGIN`);
+      expect((await redirect.execute(redirectStatement("racing-code"))).rows).toHaveLength(1);
 
-      expect(await rebuilding).toEqual({ days: 1, clicks: 1 });
-      for (const result of await Promise.all(redirects)) expect(result).not.toBeNull();
+      const rebuilding = started(rebuildDailyAccessCounts());
+      await waitForLockWait(await backendPid(client));
+      // The redirect's log row and its +1 commit only now, after the recent step asked for the row.
+      await redirect.execute(sql`COMMIT`);
+      expect(await rebuilding).toEqual(rebuilt(1, 2, 2));
       await expectDailyCountsMatchLogs();
-      const [{ count }] = await db.select({ count: sql<number>`sum(${dailyAccessCounts.count})::int` }).from(dailyAccessCounts);
-      expect(count).toBe(4);
     });
 
-    it("lets a deleteLink that comes during it wait for the table", async () => {
+    it("lets redirects to the link run while its history step runs, and counts each once", async () => {
+      const link = await insertLink("history-code");
+      await db.insert(accessLog).values({ urlMappingId: link.id, accessedAt: OLD_ACCESS });
+      await slowDeletes("daily_access_counts", HISTORY_DELETE, 1);
+
+      const rebuilding = started(rebuildDailyAccessCounts());
+      const rebuildPid = await pidRunning(HISTORY_DELETE);
+      // Not blocked by the history step's FOR KEY SHARE: both finish while it still sleeps.
+      expect(await redirectOwn("history-code")).toBe(1);
+      expect(await redirectOwn("history-code")).toBe(1);
+      expect(await isRunning(rebuildPid, HISTORY_DELETE)).toBe(true);
+
+      expect(await rebuilding).toEqual(rebuilt(1, 2, 3));
+      await expectDailyCountsMatchLogs();
+      expect(await totalClicks()).toBe(3);
+    });
+
+    it("holds back only the link in its recent step: another link's redirect runs, the link's own wait and count once", async () => {
+      const busy = await insertLink("busy-code");
+      await insertLink("other-code");
+      await db.insert(accessLog).values({ urlMappingId: busy.id, accessedAt: OLD_ACCESS });
+      await resolveShortCode("busy-code");
+      // Within the recent step's 1.5-second statement timeout.
+      await slowDeletes("daily_access_counts", RECENT_DELETE, 0.8);
+
+      const rebuilding = started(rebuildDailyAccessCounts());
+      const rebuildPid = await pidRunning(RECENT_DELETE);
+      expect(await redirectOwn("other-code")).toBe(1);
+      expect(await isRunning(rebuildPid, RECENT_DELETE)).toBe(true);
+      const waiting = Array.from({ length: 3 }, () => started(redirectOwn("busy-code")));
+      await waitForLockWait(rebuildPid);
+
+      expect(await rebuilding).toEqual(rebuilt(1, 2, 2));
+      expect(await Promise.all(waiting)).toEqual([1, 1, 1]);
+      await expectDailyCountsMatchLogs();
+      expect(await totalClicks()).toBe(6);
+    });
+
+    it("loses or doubles no click while redirects to one link race repeated rebuilds", async () => {
+      const link = await insertLink("stress-code");
+      await db.insert(accessLog).values({ urlMappingId: link.id, accessedAt: OLD_ACCESS });
+      let done = false;
+      const redirecting = started(
+        Promise.all(
+          Array.from({ length: 4 }, async () => {
+            const own = drizzle(await connect());
+            for (let i = 0; i < 25; i++) await own.execute(redirectStatement("stress-code"));
+          }),
+        ).finally(() => {
+          done = true;
+        }),
+      );
+      let runs = 0;
+      while (!done || runs === 0) {
+        expect((await rebuildDailyAccessCounts()).skipped).toEqual([]);
+        runs++;
+      }
+      await redirecting;
+
+      await expectDailyCountsMatchLogs();
+      expect(await totalClicks()).toBe(101);
+    });
+
+    // Each case finishes (no deadlock, 40P01) and leaves the deleted link no daily rows.
+    it.each([
+      { name: "deleteLink holds the row when the rebuild reaches it", slow: ["access_log", LOG_DELETE, 0.5], first: "delete" },
+      { name: "deleteLink comes during the history step", slow: ["daily_access_counts", HISTORY_DELETE, 0.8], first: "rebuild" },
+      { name: "deleteLink comes during the recent step", slow: ["daily_access_counts", RECENT_DELETE, 0.8], first: "rebuild" },
+    ] as const)("$name", async ({ slow, first }) => {
       const gone = await insertLink("gone-code");
       const kept = await insertLink("kept-code");
-      await insertAccessLogs([
-        { urlMappingId: gone.id, accessedAt: new Date("2026-01-01T01:00:00Z") },
-        { urlMappingId: kept.id, accessedAt: new Date("2026-01-01T01:00:00Z") },
-      ]);
-      await slowDeletes("daily_access_counts");
-
-      const rebuilding = rebuildDailyAccessCounts();
-      const rebuildPid = await pidRunning("DELETE FROM daily_access_counts");
-      const deleting = deleteLink("gone-code", { actor: "operator" });
-      await waitForLockWait(rebuildPid);
-      expect(await rebuilding).toEqual({ days: 2, clicks: 2 });
-      expect(await deleting).toEqual({ ok: true, changed: true });
-      await expectDailyCountsMatchLogs();
-      expect(await dailyRows()).toEqual([{ url_mapping_id: String(kept.id), day: "2026-01-01", count: "1" }]);
-    });
-
-    it("does not deadlock with a deleteLink that holds the link's row when it starts", async () => {
-      await insertLink("gone-code");
+      await db.insert(accessLog).values({ urlMappingId: gone.id, accessedAt: OLD_ACCESS });
       await resolveShortCode("gone-code");
-      // deleteLink holds the link's row lock (FOR UPDATE) during its slowed log DELETE. A rebuild
-      // holding the table would wait for that row in its foreign key check, while the delete would
-      // wait for the table to remove the daily counts: a deadlock unless the delete took the table first.
-      await slowDeletes("access_log");
+      await resolveShortCode("kept-code");
+      await slowDeletes(slow[0], slow[1], slow[2]);
 
-      const deleting = deleteLink("gone-code", { actor: "operator" });
-      const deletePid = await pidRunning("DELETE FROM access_log");
-      const rebuilding = rebuildDailyAccessCounts();
-      await waitForLockWait(deletePid);
-      expect(await deleting).toEqual({ ok: true, changed: true });
-      expect(await rebuilding).toEqual({ days: 0, clicks: 0 });
-      expect(await dailyRows()).toEqual([]);
-      expect(await db.$count(accessLog)).toBe(0);
+      const deleting = () => deleteLink("gone-code", { actor: "operator" });
+      let deleted: Promise<unknown>;
+      let rebuild: Promise<RebuildResult>;
+      if (first === "delete") {
+        deleted = started(deleting());
+        const deletePid = await pidRunning(LOG_DELETE);
+        rebuild = started(rebuildDailyAccessCounts());
+        await waitForLockWait(deletePid);
+      } else {
+        rebuild = started(rebuildDailyAccessCounts());
+        const rebuildPid = await pidRunning(slow[1]);
+        deleted = started(deleting());
+        await waitForLockWait(rebuildPid);
+      }
+
+      expect(await deleted).toEqual({ ok: true, changed: true });
+      expect((await rebuild).skipped).toEqual([]);
+      await expectDailyCountsMatchLogs();
+      expect((await dailyRows()).map((row) => row.url_mapping_id)).toEqual([String(kept.id)]);
+      expect(await db.$count(accessLog)).toBe(1);
     });
-  });
-
-  it("gives up after its lock timeout, so redirects queued behind it wait no longer than that", async () => {
-    await insertLink("held-code");
-    const holder = new Client({ connectionString: process.env.DATABASE_URL });
-    await holder.connect();
-    try {
-      // A transaction holding ROW EXCLUSIVE on the table for long, as a deleteLink with many logs does.
-      await holder.query("BEGIN");
-      await holder.query("LOCK TABLE daily_access_counts IN ROW EXCLUSIVE MODE");
-      const started = Date.now();
-      // 55P03: lock_not_available (lock_timeout).
-      const gaveUp = expect(rebuildDailyAccessCounts()).rejects.toMatchObject({ cause: { code: "55P03" } });
-      await waitForLockWait(await backendPid(holder));
-      // Queued behind the rebuild's waiting EXCLUSIVE request, though compatible with the holder.
-      const redirect = resolveShortCode("held-code");
-      await gaveUp;
-      expect(Date.now() - started).toBeLessThan(4_000);
-      // Completes while the holder still holds its lock: only the rebuild's request was in the way.
-      expect(await redirect).not.toBeNull();
-      await holder.query("ROLLBACK");
-    } finally {
-      await holder.end();
-    }
-    await expectDailyCountsMatchLogs();
   });
 });
 
@@ -301,29 +447,55 @@ describe("daily_access_counts table", () => {
   });
 });
 
+const clients: Client[] = [];
+/** A connection of its own, outside the app's pool, closed after the test. */
+async function connect(): Promise<Client> {
+  const client = new Client({ connectionString: process.env.DATABASE_URL });
+  clients.push(client);
+  await client.connect();
+  return client;
+}
+afterEach(async () => {
+  await Promise.all(clients.splice(0).map((client) => client.end()));
+});
+
+// The polling helpers give up after about 5 seconds, far longer than any wait they look for.
+const POLLS = 500;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /** Waits until some backend is blocked on a lock held by `blockerPid`. */
 async function waitForLockWait(blockerPid: number) {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < POLLS; i++) {
     const { rows } = await db.execute<{ waiting: number }>(
       sql`SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE ${blockerPid}::int = ANY(pg_blocking_pids(pid))`,
     );
     if (rows[0].waiting > 0) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await sleep(10);
   }
   throw new Error("no backend started waiting for the lock");
 }
 
 /** Waits until another backend is running a statement that starts with `prefix`, and returns its pid. */
 async function pidRunning(prefix: string): Promise<number> {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < POLLS; i++) {
     const { rows } = await db.execute<{ pid: number }>(sql`
       SELECT pid FROM pg_stat_activity
-      WHERE pid <> pg_backend_pid() AND state = 'active' AND ltrim(query) LIKE ${`${prefix}%`}
+      WHERE pid <> pg_backend_pid() AND state = 'active' AND starts_with(ltrim(query), ${prefix})
     `);
     if (rows[0]) return rows[0].pid;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await sleep(10);
   }
   throw new Error(`no backend started running ${prefix}`);
+}
+
+/** Whether backend `pid` is still running a statement that starts with `prefix`. */
+async function isRunning(pid: number, prefix: string): Promise<boolean> {
+  const { rows } = await db.execute<{ running: boolean }>(sql`
+    SELECT EXISTS (
+      SELECT 1 FROM pg_stat_activity WHERE pid = ${pid}::int AND state = 'active' AND starts_with(ltrim(query), ${prefix})
+    ) AS running
+  `);
+  return rows[0].running;
 }
 
 async function backendPid(client: Client): Promise<number> {

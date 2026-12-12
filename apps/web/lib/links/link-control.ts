@@ -84,11 +84,9 @@ export async function enableLink(shortCode: string, principal: Principal): Promi
  * then fail isActiveLink; statement (2) starts with a fresh snapshot that sees every log row
  * committed before the lock was ours.
  *
- * ROW EXCLUSIVE on daily_access_counts is taken first, before the row lock, as a redirect takes its
- * table locks before its row locks. Otherwise the daily-counts rebuild, holding its EXCLUSIVE table
- * lock and waiting in a foreign key check for this link's row, and this delete, holding that row and
- * waiting for the table, would deadlock (lib/analytics/daily-access-counts.ts). While a rebuild
- * holds the table, the delete waits for it up to its lock timeout.
+ * The row lock comes before any daily_access_counts row, as for every writer of those rows, so the
+ * delete cannot deadlock with redirects or the daily-counts rebuild; while the rebuild works on this
+ * link, the delete waits for it (lib/analytics/daily-access-counts.ts), up to its lock timeout.
  *
  * Every statement runs under DELETE_TIMEOUTS instead of the pool's statement timeout. While the
  * transaction runs, redirects to this link wait for its row lock (and fail at their own statement
@@ -98,7 +96,6 @@ export async function deleteLink(shortCode: string, principal: DeletePrincipal):
   const actor = supportedActor(principal);
   return db.transaction(async (tx) => {
     await tx.execute(DELETE_TIMEOUTS);
-    await tx.execute(sql`LOCK TABLE daily_access_counts IN ROW EXCLUSIVE MODE`);
     // (1) Tombstone.
     const { rows } = await tx.execute<{ outcome: Outcome; id: string | null }>(
       controlStatement(

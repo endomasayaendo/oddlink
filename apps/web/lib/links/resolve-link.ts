@@ -49,12 +49,14 @@ function redirectableLink(shortCode: string): SQL {
  * expression the rebuild groups access_log by, so the two always agree. accessed_at is set to
  * `now()` (what its default would give) only so tests can move it with the test clock.
  *
- * Locks, in this order: when the statement is parsed, ROW EXCLUSIVE on all three tables; then the
- * link's url_mappings row (the UPDATE), held to commit; then its daily_access_counts row (the
- * upsert). Every redirect to one link waits for the url_mappings row lock first, so the daily row
- * lock is never contended by another redirect; it adds work inside that critical section, not a
- * new wait. The rebuild's EXCLUSIVE table lock is the one thing a redirect can newly wait for
- * (see lib/analytics/daily-access-counts.ts).
+ * Locks, in this order: when the statement is parsed, ROW EXCLUSIVE on all three tables (nothing
+ * the app or the rebuild runs takes a table lock that conflicts with it); then the link's
+ * url_mappings row (the UPDATE, `FOR NO KEY UPDATE` strength), held to commit; then its
+ * daily_access_counts row (the upsert). Every redirect to one link waits for the url_mappings row
+ * lock first, so the daily row lock is never contended by another redirect; it adds work inside
+ * that critical section, not a new wait. The one new wait is the daily-counts rebuild's second step
+ * on this same link, which holds the row for about two days of the link's log
+ * (lib/analytics/daily-access-counts.ts); redirects to other links are not affected.
  */
 export function redirectStatement(shortCode: string): SQL {
   return sql`

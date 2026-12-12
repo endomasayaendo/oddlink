@@ -1,5 +1,5 @@
+import { errorCode } from "@/lib/db/error-code";
 import { type ControlResult, deleteLink, disableLink, enableLink } from "@/lib/links/link-control";
-import { errorCode } from "../error-code";
 import { type Command, describeResult, EXIT, type ExitCode, exitCodeFor, parseArgs, USAGE } from "./args";
 
 export type CliIo = {
