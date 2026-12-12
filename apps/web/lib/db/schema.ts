@@ -10,6 +10,11 @@ export const SHORT_CODE_MAX_LENGTH = 255;
  */
 export const WORD_MAX_LENGTH = Math.floor((SHORT_CODE_MAX_LENGTH - "with".length - 5) / 5);
 
+// Row Level Security: every table calls .enableRLS() and has no policies, so roles that do not
+// bypass RLS (Supabase's anon / authenticated through the Data API) can read and write nothing.
+// The app connects as the table owner, which bypasses RLS (never FORCE it). A new table must call
+// .enableRLS() too; tests/db/row-level-security.test.ts fails otherwise.
+
 /** Who disabled or deleted a link. */
 export const linkActor = pgEnum("link_actor", ["owner", "operator", "automated"]);
 
@@ -40,7 +45,7 @@ export const urlMappings = pgTable(
     check("url_unless_deleted", sql`${t.deletedAt} IS NOT NULL OR ${t.originalUrl} IS NOT NULL`),
     check("tombstone_is_empty", sql`${t.deletedAt} IS NULL OR ${t.originalUrl} IS NULL`),
   ],
-);
+).enableRLS();
 
 export const accessLog = pgTable(
   "access_log",
@@ -54,7 +59,7 @@ export const accessLog = pgTable(
   },
   // Leading url_mapping_id serves per-link lookups (deletes, FK checks); accessed_at orders a link's rows by time.
   (t) => [index("idx_access_log_url_mapping_id_accessed_at").on(t.urlMappingId, t.accessedAt)],
-);
+).enableRLS();
 
 const wordTable = (name: string) =>
   pgTable(
@@ -67,7 +72,7 @@ const wordTable = (name: string) =>
       updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     },
     (t) => [check(`${name}_word_length_check`, sql`char_length(${t.word}) <= ${sql.raw(String(WORD_MAX_LENGTH))}`)],
-  );
+  ).enableRLS();
 
 export const adjectives = wordTable("adjectives");
 export const nouns = wordTable("nouns");
@@ -88,4 +93,4 @@ export const rateLimits = pgTable(
   },
   // window_start is indexed so stale rows can be purged by age.
   (t) => [primaryKey({ columns: [t.scope, t.key] }), index("idx_rate_limits_window_start").on(t.windowStart)],
-);
+).enableRLS();

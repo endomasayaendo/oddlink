@@ -253,6 +253,7 @@ Create the Vercel project with **Root Directory** set to `apps/web`; Vercel inst
 
 - **Node.js version:** `apps/web/package.json` pins `"engines": { "node": "26.x" }`, the same major as `.nvmrc` and CI. Vercel's `engines.node` overrides the project's **Node.js Version** setting (Settings → Build and Deployment), but set that to **26.x** too so the two never disagree. Keep a single `N.x` major: an open range such as `>=26` lets Vercel move to a newer major on its own. To change the major, update `.nvmrc`, `apps/web` `engines` and `@types/node` together, and keep the root `engines` range admitting it; `apps/web/tests/node-version.test.ts` fails if they disagree.
 - **Environment variables:** see [Environment Variables](#environment-variables); set the production ones for Preview as well as Production.
+- **Supabase Data API:** turn it off in the Supabase dashboard. The app connects to Postgres directly and never uses it; Row Level Security on every table is a second layer, not a reason to leave it on (see [Database connection](#database-connection)).
 
 ---
 
@@ -306,3 +307,9 @@ ALTER ROLE <app_role> SET statement_timeout = '5s';
 ```
 
 `<app_role>` is the Postgres role the app connects as (with the shared pooler, the user `postgres.<project-ref>` is the role `postgres`). Postgres applies a role setting when a server session starts, so it does not depend on the pooler; server connections the pooler already holds keep the old value until they are replaced. The setting affects every session of that role, including `pnpm db:migrate` and the dashboard's SQL editor when they use the same role, so a dedicated role for the app is preferable to changing `postgres`. Check it with `SELECT rolname, rolconfig FROM pg_roles WHERE rolname = '<app_role>';` (`SHOW statement_timeout` in an existing session does not reflect it).
+
+**Row Level Security.** Every table has Row Level Security enabled and no policies, so a role that does not bypass RLS, such as Supabase's `anon` and `authenticated` roles behind the Data API (PostgREST), can neither read nor change any row. The app is not affected: it connects as the role that owns the tables (`postgres` locally and on Supabase), and a table's owner bypasses RLS. For that reason RLS is never `FORCE`d, and a dedicated app role (see above) must own the tables or have `BYPASSRLS`, or the app can read and write nothing. A new table must call `.enableRLS()` in `apps/web/lib/db/schema.ts`, so that `pnpm db:generate` emits `ENABLE ROW LEVEL SECURITY` in its migration; `apps/web/tests/db/row-level-security.test.ts` fails if any table in `public` has RLS off. A table created by hand-written SQL needs its own `ALTER TABLE … ENABLE ROW LEVEL SECURITY`.
+
+Supabase's security advisor will report the INFO lint `rls_enabled_no_policy` for every table. That is expected: no policies is the point, so do not add policies to silence it. RLS and the test cover tables only: a view in `public` would be exposed through the Data API, because a view runs with its owner's rights by default; create any future view `WITH (security_invoker = true)` so it applies the caller's RLS, or keep it out of `public`.
+
+RLS is the second layer, not a substitute: the app never uses the Data API, so turn it off as well in the Supabase dashboard's Data API settings (a project setting, not something a migration can do).
