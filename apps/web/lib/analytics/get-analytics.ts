@@ -1,7 +1,7 @@
 import { eq, sql } from "drizzle-orm";
 import { db } from "@/lib/db";
-import { accessLog, urlMappings } from "@/lib/db/schema";
-import { APP_TIME_ZONE, shortUrlFor } from "@/lib/constants";
+import { dailyAccessCounts, urlMappings } from "@/lib/db/schema";
+import { shortUrlFor } from "@/lib/constants";
 import { type LinkActor, linkState, toLinkStatus } from "@/lib/links/link-state";
 import { toRedirectUrl } from "@/lib/links/resolve-link";
 
@@ -31,18 +31,15 @@ export type Analytics =
   | { state: "deleted"; shortCode: string };
 
 export async function getAnalytics(shortCode: string): Promise<Analytics | null> {
-  // Days are counted in APP_TIME_ZONE rather than the database server's zone.
-  const day = sql<string>`to_char((${accessLog.accessedAt} AT TIME ZONE ${APP_TIME_ZONE})::date, 'YYYY-MM-DD')`;
+  // Reads only the daily counts (days in APP_TIME_ZONE, kept by the redirect), never access_log,
+  // so the cost grows with the number of days that had clicks, not with the clicks.
   const dailyQuery = db
-    .select({ date: day, count: sql<number>`count(*)::int` })
-    .from(accessLog)
+    .select({ date: sql<string>`to_char(${dailyAccessCounts.day}, 'YYYY-MM-DD')`, count: dailyAccessCounts.count })
+    .from(dailyAccessCounts)
     // Filter by short code (not mapping.id) so this can run alongside the mapping lookup.
-    .innerJoin(urlMappings, eq(accessLog.urlMappingId, urlMappings.id))
+    .innerJoin(urlMappings, eq(dailyAccessCounts.urlMappingId, urlMappings.id))
     .where(eq(urlMappings.shortCode, shortCode))
-    // By position: the time zone is bound as a separate parameter in each clause,
-    // so Postgres wouldn't treat repeated expressions as the same.
-    .groupBy(sql`1`)
-    .orderBy(sql`1`);
+    .orderBy(dailyAccessCounts.day);
 
   const mappingQuery = db
     .select({

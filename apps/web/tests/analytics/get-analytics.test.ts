@@ -1,8 +1,9 @@
 import { sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { db } from "@/lib/db";
-import { accessLog, urlMappings } from "@/lib/db/schema";
+import { urlMappings } from "@/lib/db/schema";
 import { type Analytics, getAnalytics } from "@/lib/analytics/get-analytics";
+import { insertAccessLogs } from "../utils/access-log";
 import { resetUrlTables } from "../utils/reset-db";
 
 resetUrlTables();
@@ -24,7 +25,7 @@ async function liveAnalytics(shortCode: string): Promise<Extract<Analytics, { st
 describe("getAnalytics", () => {
   it("builds the analytics from the mapping and daily counts", async () => {
     const link = await insertLink();
-    await db.insert(accessLog).values([
+    await insertAccessLogs([
       // 23:30 UTC on Jan 1 is already Jan 2 in Tokyo.
       { urlMappingId: link.id, accessedAt: new Date("2026-01-01T23:30:00Z") },
       { urlMappingId: link.id, accessedAt: new Date("2026-01-02T01:00:00Z") },
@@ -59,7 +60,7 @@ describe("getAnalytics", () => {
   it("counts only the accesses of the requested link", async () => {
     const a = await insertLink({ shortCode: "code-a" });
     const b = await insertLink({ shortCode: "code-b" });
-    await db.insert(accessLog).values([
+    await insertAccessLogs([
       { urlMappingId: a.id, accessedAt: new Date("2026-01-01T01:00:00Z") },
       { urlMappingId: a.id, accessedAt: new Date("2026-01-01T02:00:00Z") },
       { urlMappingId: b.id, accessedAt: new Date("2026-01-01T03:00:00Z") },
@@ -76,7 +77,7 @@ describe("getAnalytics", () => {
   it("splits days at midnight in APP_TIME_ZONE and sorts them ascending", async () => {
     const link = await insertLink();
     // Inserted out of order; 15:00 UTC is midnight in Tokyo.
-    await db.insert(accessLog).values([
+    await insertAccessLogs([
       { urlMappingId: link.id, accessedAt: new Date("2026-01-01T15:00:00Z") },
       { urlMappingId: link.id, accessedAt: new Date("2026-01-01T14:59:59.999Z") },
     ]);
@@ -89,7 +90,7 @@ describe("getAnalytics", () => {
 
   it("returns a Date for expiresAt, numbers for counts and strings for dates", async () => {
     const link = await insertLink({ expiresAt: new Date("2099-01-01T00:00:00Z") });
-    await db.insert(accessLog).values({ urlMappingId: link.id, accessedAt: new Date("2026-01-01T01:00:00Z") });
+    await insertAccessLogs([{ urlMappingId: link.id, accessedAt: new Date("2026-01-01T01:00:00Z") }]);
 
     const analytics = await liveAnalytics("stats-code");
     expect(analytics?.expiresAt).toBeInstanceOf(Date);
@@ -102,7 +103,7 @@ describe("getAnalytics", () => {
 
   it("still returns analytics for an expired link", async () => {
     const link = await insertLink({ expiresAt: new Date("2020-01-01T00:00:00Z") });
-    await db.insert(accessLog).values({ urlMappingId: link.id, accessedAt: new Date("2019-12-31T01:00:00Z") });
+    await insertAccessLogs([{ urlMappingId: link.id, accessedAt: new Date("2019-12-31T01:00:00Z") }]);
 
     const analytics = await liveAnalytics("stats-code");
     expect(analytics.state).toBe("expired");

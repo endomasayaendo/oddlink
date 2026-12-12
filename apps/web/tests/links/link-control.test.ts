@@ -3,7 +3,8 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { Client } from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
-import { accessLog, urlMappings } from "@/lib/db/schema";
+import { rebuildDailyAccessCounts } from "@/lib/analytics/daily-access-counts";
+import { accessLog, dailyAccessCounts, urlMappings } from "@/lib/db/schema";
 import { issueShortUrl } from "@/lib/links/issue-link";
 import { type ControlResult, deleteLink, disableLink, enableLink, type Principal } from "@/lib/links/link-control";
 import { type LinkActor, linkState } from "@/lib/links/link-state";
@@ -50,6 +51,8 @@ async function insertLink(shortCode: string, fixture: { expiresAt: Date; set?: S
     if (fixture === fixtures.deleted) await db.delete(accessLog).where(eq(accessLog.urlMappingId, id));
     await db.execute(sql`UPDATE url_mappings SET ${fixture.set} WHERE id = ${id}`);
   }
+  // Daily counts for the logs just written, as the redirects that wrote them would have left.
+  await rebuildDailyAccessCounts();
 }
 
 async function setup(fixture: Fixture) {
@@ -80,9 +83,14 @@ async function readRow(shortCode: string) {
     .select({ logs: sql<number>`count(*)::int` })
     .from(accessLog)
     .where(eq(accessLog.urlMappingId, row.id));
+  // The clicks in the link's daily counts; they must always equal its logs.
+  const [{ daily }] = await db
+    .select({ daily: sql<number>`coalesce(sum(${dailyAccessCounts.count}), 0)::int` })
+    .from(dailyAccessCounts)
+    .where(eq(dailyAccessCounts.urlMappingId, row.id));
   const summary: Row =
     row.state === "disabled" ? `disabled:${row.disabledBy!}` : row.state === "deleted" ? `deleted:${row.deletedBy!}` : row.state;
-  return { ...row, logs, summary };
+  return { ...row, logs, daily, summary };
 }
 
 async function expectRow(expected: Row | null, { restamped }: { restamped: boolean }) {
@@ -91,9 +99,9 @@ async function expectRow(expected: Row | null, { restamped }: { restamped: boole
   expect(row?.summary).toBe(expected);
   if (expected.startsWith("deleted")) {
     // Tombstone: short_code kept, data gone, no disable left behind.
-    expect(row).toMatchObject({ originalUrl: null, accessCount: 0, logs: 0, disabledAt: null, disabledBy: null });
+    expect(row).toMatchObject({ originalUrl: null, accessCount: 0, logs: 0, daily: 0, disabledAt: null, disabledBy: null });
   } else {
-    expect(row).toMatchObject({ originalUrl: URL_, accessCount: LOGS, logs: LOGS });
+    expect(row).toMatchObject({ originalUrl: URL_, accessCount: LOGS, logs: LOGS, daily: LOGS });
   }
   const stamp = expected.startsWith("deleted") ? row!.deletedAt : row!.disabledAt;
   if (stamp) expect(stamp.getTime() !== STAMP.getTime()).toBe(restamped);
@@ -112,7 +120,7 @@ async function expectInvariants() {
   `).then((r) => r.rows);
   expect(violations).toBe(0);
   // Another link's data is never touched.
-  expect(await readRow(BYSTANDER)).toMatchObject({ summary: "active", originalUrl: URL_, accessCount: LOGS, logs: LOGS });
+  expect(await readRow(BYSTANDER)).toMatchObject({ summary: "active", originalUrl: URL_, accessCount: LOGS, logs: LOGS, daily: LOGS });
 }
 
 const ok = (changed: boolean): ControlResult => ({ ok: true, changed });
@@ -251,11 +259,12 @@ describe("owner principal", () => {
 });
 
 describe("deleteLink tombstone", () => {
-  it("removes only that link's logs and keeps its short_code", async () => {
+  it("removes only that link's logs and daily counts and keeps its short_code", async () => {
     await setup("active");
+    expect(await readRow(CODE)).toMatchObject({ logs: LOGS, daily: LOGS });
     expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
     const row = await readRow(CODE);
-    expect(row).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
+    expect(row).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0, daily: 0 });
     const [{ orphans }] = await db
       .select({ orphans: sql<number>`count(*)::int` })
       .from(accessLog)
@@ -279,8 +288,10 @@ describe("deleteLink tombstone", () => {
     expect(await readRow(CODE)).toEqual(before);
   });
 
-  it("leaves no orphan logs when a redirect commits while the delete waits for the row lock", async () => {
+  it("leaves no orphan logs or daily counts when a redirect commits while the delete waits for the row lock", async () => {
     await setup("active");
+    // So the redirect's +1 inserts a new daily row, which the delete's start snapshot could not see.
+    await db.execute(sql`DELETE FROM daily_access_counts WHERE url_mapping_id = (SELECT id FROM url_mappings WHERE short_code = ${CODE})`);
     const client = new Client({ connectionString: process.env.DATABASE_URL });
     await client.connect();
     try {
@@ -299,7 +310,7 @@ describe("deleteLink tombstone", () => {
     }
 
     const row = await readRow(CODE);
-    expect(row).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
+    expect(row).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0, daily: 0 });
     const [{ orphans }] = await db
       .select({ orphans: sql<number>`count(*)::int` })
       .from(accessLog)
@@ -370,7 +381,7 @@ describe("deleteLink timeouts", () => {
     expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
 
     expect(seen).toEqual([{ statement_timeout: "5min", lock_timeout: "5s" }]);
-    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
+    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0, daily: 0 });
     await expectInvariants();
   });
 

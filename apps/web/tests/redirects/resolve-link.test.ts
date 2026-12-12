@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { db } from "@/lib/db";
 import { accessLog, urlMappings } from "@/lib/db/schema";
 import { findActiveLink, resolveShortCode, toRedirectUrl } from "@/lib/links/resolve-link";
+import { dailyRows, logsOf } from "../utils/access-log";
 import { resetUrlTables } from "../utils/reset-db";
 
 resetUrlTables();
@@ -14,7 +15,6 @@ const future = () => new Date(Date.now() + 86_400_000);
 const past = () => new Date(Date.now() - 86_400_000);
 const countOf = async (shortCode: string) =>
   (await db.query.urlMappings.findFirst({ where: eq(urlMappings.shortCode, shortCode) }))!.accessCount;
-const logsOf = (urlMappingId: number) => db.$count(accessLog, eq(accessLog.urlMappingId, urlMappingId));
 // Issuing only accepts http(s), so an unusable URL can only get in by editing the row directly.
 const corrupt = (shortCode: string, originalUrl: string) =>
   db.execute(sql`UPDATE url_mappings SET original_url = ${originalUrl} WHERE short_code = ${shortCode}`);
@@ -75,6 +75,7 @@ describe("resolveShortCode", () => {
   it("does not write a log row for an unknown code", async () => {
     await resolveShortCode("missing-code");
     expect(await db.$count(accessLog)).toBe(0);
+    expect(await dailyRows()).toEqual([]);
   });
 
   it.each(["javascript:alert(1)", "file:///etc/passwd", "not a url", "ftp://example.com"])(

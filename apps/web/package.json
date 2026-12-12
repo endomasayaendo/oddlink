@@ -18,6 +18,7 @@
     "link:disable": "tsx scripts/link-control.ts disable",
     "link:enable": "tsx scripts/link-control.ts enable",
     "link:delete": "tsx scripts/link-control.ts delete",
+    "analytics:rebuild": "tsx scripts/analytics-rebuild.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "next typegen && tsc --noEmit"

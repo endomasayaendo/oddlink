@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import AnalyticsPage from "@/app/analytics/[shortCode]/page";
 import PreviewPage from "@/app/preview/[shortCode]/page";
 import { db } from "@/lib/db";
-import { accessLog, urlMappings } from "@/lib/db/schema";
+import { urlMappings } from "@/lib/db/schema";
 import { FLAGGED_REASON } from "@/lib/links/gone";
 import { type Anchor, anchorsOf, NOT_FOUND, type Page, renderPage, textOf } from "../utils/render-page";
+import { insertAccessLogs } from "../utils/access-log";
 import { resetUrlTables } from "../utils/reset-db";
 
 resetUrlTables();
@@ -134,7 +135,7 @@ describe("analytics page content", () => {
 
   it("draws the chart instead once there are clicks", async () => {
     const link = await insertLink({ accessCount: 1 });
-    await db.insert(accessLog).values({ urlMappingId: link.id, accessedAt: CREATED_AT });
+    await insertAccessLogs([{ urlMappingId: link.id, accessedAt: CREATED_AT }]);
     expect(textOf(await analytics())).not.toContain("No access data yet");
   });
 });

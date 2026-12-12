@@ -74,7 +74,8 @@ export async function enableLink(shortCode: string, principal: Principal): Promi
 /**
  * Deletes a link irreversibly: the row stays as a tombstone that keeps its short_code forever (so
  * the phrase is never issued again), its URL and count are cleared, any disable is dropped, and
- * its access_log rows are removed. Deleting a tombstone again is `changed: false`.
+ * its access_log and daily_access_counts rows are removed. Deleting a tombstone again is
+ * `changed: false`.
  *
  * Two statements in one transaction rather than one CTE. Under READ COMMITTED a CTE's
  * `DELETE FROM access_log` would use the statement's start snapshot: if a redirect holding the row
@@ -83,7 +84,13 @@ export async function enableLink(shortCode: string, principal: Principal): Promi
  * then fail isActiveLink; statement (2) starts with a fresh snapshot that sees every log row
  * committed before the lock was ours.
  *
- * Both statements run under DELETE_TIMEOUTS instead of the pool's statement timeout. While the
+ * ROW EXCLUSIVE on daily_access_counts is taken first, before the row lock, as a redirect takes its
+ * table locks before its row locks. Otherwise the daily-counts rebuild, holding its EXCLUSIVE table
+ * lock and waiting in a foreign key check for this link's row, and this delete, holding that row and
+ * waiting for the table, would deadlock (lib/analytics/daily-access-counts.ts). While a rebuild
+ * holds the table, the delete waits for it up to its lock timeout.
+ *
+ * Every statement runs under DELETE_TIMEOUTS instead of the pool's statement timeout. While the
  * transaction runs, redirects to this link wait for its row lock (and fail at their own statement
  * timeout); a link disabled beforehand is skipped by redirects without waiting.
  */
@@ -91,6 +98,7 @@ export async function deleteLink(shortCode: string, principal: DeletePrincipal):
   const actor = supportedActor(principal);
   return db.transaction(async (tx) => {
     await tx.execute(DELETE_TIMEOUTS);
+    await tx.execute(sql`LOCK TABLE daily_access_counts IN ROW EXCLUSIVE MODE`);
     // (1) Tombstone.
     const { rows } = await tx.execute<{ outcome: Outcome; id: string | null }>(
       controlStatement(
@@ -101,8 +109,11 @@ export async function deleteLink(shortCode: string, principal: DeletePrincipal):
       ),
     );
     const { outcome, id } = rows[0];
-    // (2) Remove this link's logs, only when (1) made the tombstone.
-    if (outcome === "changed") await tx.execute(sql`DELETE FROM access_log WHERE url_mapping_id = ${id}`);
+    // (2) Remove this link's logs and daily counts, only when (1) made the tombstone.
+    if (outcome === "changed") {
+      await tx.execute(sql`DELETE FROM access_log WHERE url_mapping_id = ${id}`);
+      await tx.execute(sql`DELETE FROM daily_access_counts WHERE url_mapping_id = ${id}`);
+    }
     return toResult(outcome === "deleted" ? "unchanged" : outcome);
   });
 }

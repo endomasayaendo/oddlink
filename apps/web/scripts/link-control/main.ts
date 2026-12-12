@@ -1,4 +1,5 @@
 import { type ControlResult, deleteLink, disableLink, enableLink } from "@/lib/links/link-control";
+import { errorCode } from "../error-code";
 import { type Command, describeResult, EXIT, type ExitCode, exitCodeFor, parseArgs, USAGE } from "./args";
 
 export type CliIo = {
@@ -67,19 +68,4 @@ export async function main(argv: readonly string[], io: CliIo): Promise<ExitCode
   const { stream, line } = describeResult(command, shortCode, result);
   io[stream](line);
   return exitCodeFor(result);
-}
-
-/**
- * The first string `code` (SQLSTATE or a Node error code such as `ECONNREFUSED`) on the error or its
- * `cause` chain. Drizzle wraps driver errors in an error without a code and keeps the original as
- * `cause`.
- */
-function errorCode(err: unknown): string | undefined {
-  let current = err;
-  for (let depth = 0; depth < 5 && typeof current === "object" && current !== null; depth++) {
-    const { code, cause } = current as { code?: unknown; cause?: unknown };
-    if (typeof code === "string") return code;
-    current = cause;
-  }
-  return undefined;
 }
