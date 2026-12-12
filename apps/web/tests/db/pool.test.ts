@@ -1,6 +1,6 @@
 import type { Pool } from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createPool } from "@/lib/db";
+import { createPool, sharedPool } from "@/lib/db";
 
 const pools: Pool[] = [];
 
@@ -20,6 +20,25 @@ describe("createPool", () => {
     const pool = newPool();
     expect(pool.options.connectionTimeoutMillis).toBe(5000);
     expect(pool.options.statement_timeout).toBe(5000);
+  });
+
+  it("keeps the pool small and closes idle connections quickly", () => {
+    const pool = newPool();
+    expect(pool.options.max).toBe(5);
+    expect(pool.options.idleTimeoutMillis).toBe(5000);
+  });
+
+  it("connects without TLS when DATABASE_CA_CERT is unset", () => {
+    expect(newPool().options.ssl).toBe(false);
+  });
+
+  it("works off Vercel with attachDatabasePool installed", async () => {
+    const pool = newPool();
+    expect(pool.listenerCount("release")).toBeGreaterThan(0);
+    const client = await pool.connect();
+    client.release();
+    const { rows } = await pool.query("SELECT 1 AS one");
+    expect(rows[0].one).toBe(1);
   });
 
   it("logs pool errors without leaking secrets", () => {
@@ -48,5 +67,24 @@ describe("createPool", () => {
     expect(spy).toHaveBeenCalled();
     const { rows } = await pool.query("SELECT 1 AS one");
     expect(rows[0].one).toBe(1);
+  });
+});
+
+describe("sharedPool", () => {
+  it("reuses one pool when the db module is evaluated again in the same process", async () => {
+    vi.resetModules();
+    const first = await import("@/lib/db");
+    vi.resetModules();
+    const second = await import("@/lib/db");
+
+    expect(second.db.$client).toBe(first.db.$client);
+    expect(second.sharedPool()).toBe(first.db.$client);
+    expect(first.db.$client.listenerCount("error")).toBe(1);
+  });
+
+  it("returns the existing pool without creating another", () => {
+    const create = vi.fn(createPool);
+    expect(sharedPool(create)).toBe(sharedPool(create));
+    expect(create).not.toHaveBeenCalled();
   });
 });
