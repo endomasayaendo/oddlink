@@ -22,8 +22,8 @@ const countOf = async (shortCode: string) =>
 
 const logsOf = (urlMappingId: number) => db.$count(accessLog, eq(accessLog.urlMappingId, urlMappingId));
 
-function request(path: string, method = "GET") {
-  return { res: proxy(new NextRequest(`http://localhost:3000${path}`, { method })) };
+function request(path: string, method = "GET", headers: Record<string, string> = {}) {
+  return { res: proxy(new NextRequest(`http://localhost:3000${path}`, { method, headers })) };
 }
 
 const passesThrough = (res: Response) => res.headers.get("x-middleware-next") === "1";
@@ -145,7 +145,7 @@ describe("proxy redirects", () => {
     ["DEL", "/%7F"],
     ["a key over 255 characters", `/${"a".repeat(256)}`],
     ["a key over 255 code points", `/${encodeURIComponent("😀".repeat(256))}`],
-    ["a file name", "/robots.txt"],
+    ["a file name", "/sitemap.xml"],
     ["a dotted key", "/foo.bar"],
     ["an icon path", "/apple-touch-icon.png"],
   ])("serves the 404 page for %s without touching the database", async (_, path) => {
@@ -205,9 +205,45 @@ describe("proxy redirects", () => {
     expect(console.error).toHaveBeenCalled();
   });
 
+  const CHROME =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+
+  const redirectShape = (res: Response) => ({
+    status: res.status,
+    headers: Object.fromEntries(res.headers.entries()),
+  });
+
+  it.each([
+    ["a Sec-Purpose prefetch", { "user-agent": CHROME, "sec-purpose": "prefetch" }],
+    ["a Sec-Purpose prerender prefetch", { "user-agent": CHROME, "sec-purpose": "prefetch;prerender" }],
+    ["a legacy Purpose prefetch", { "user-agent": CHROME, purpose: "Prefetch" }],
+    ["Slackbot", { "user-agent": "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)" }],
+    ["Googlebot", { "user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)" }],
+    ["facebookexternalhit", { "user-agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)" }],
+  ])("redirects %s exactly like a click without counting or logging it", async (_, headers) => {
+    const link = await insertLink("bot-code", "https://example.com/target", future());
+    const uncounted = await request("/bot-code", "GET", headers).res;
+    expect(uncounted.status).toBe(302);
+    expect(uncounted.headers.get("location")).toBe("https://example.com/target");
+    expect(await countOf("bot-code")).toBe(0);
+    expect(await logsOf(link.id)).toBe(0);
+
+    const click = await request("/bot-code", "GET", { "user-agent": CHROME }).res;
+    expect(redirectShape(uncounted)).toEqual(redirectShape(click));
+    expect(await countOf("bot-code")).toBe(1);
+    expect(await logsOf(link.id)).toBe(1);
+  });
+
+  it("serves the 404 page for an unknown code on a prefetch or bot GET", async () => {
+    expectNotFound(await request("/missing-code", "GET", { "sec-purpose": "prefetch" }).res);
+    expectNotFound(await request("/missing-code", "GET", { "user-agent": "Twitterbot/1.0" }).res);
+  });
+
   it.each(["POST", "PUT", "DELETE", "PATCH"])("answers %s with 405 without counting a click", async (method) => {
     const link = await insertLink("go-code", "https://example.com", future());
-    expect((await request("/go-code", method).res).status).toBe(405);
+    const response = await request("/go-code", method).res;
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBe("GET, HEAD, OPTIONS");
     expect(await countOf("go-code")).toBe(0);
     expect(await logsOf(link.id)).toBe(0);
   });
@@ -358,7 +394,7 @@ describe("proxy preview", () => {
     expect(await logsOf(link.id)).toBe(0);
   });
 
-  it.each(["/not-found+", "/favicon.ico+"])("serves the 404 page for %s instead of passing it on", async (path) => {
+  it.each(["/not-found+", "/favicon.ico+", "/robots.txt+"])("serves the 404 page for %s instead of passing it on", async (path) => {
     expectNotFound(await request(path).res);
   });
 
@@ -380,7 +416,9 @@ describe("proxy preview", () => {
   it.each(["POST", "PUT", "DELETE", "PATCH"])("answers %s with 405 without a lookup", async (method) => {
     const execute = vi.spyOn(db, "execute");
     await insertLink("go-code", "https://example.com", future());
-    expect((await request("/go-code+", method).res).status).toBe(405);
+    const response = await request("/go-code+", method).res;
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBe("GET, HEAD, OPTIONS");
     expect(execute).not.toHaveBeenCalled();
     expect(await countOf("go-code")).toBe(0);
   });
@@ -436,7 +474,7 @@ describe("proxy preview", () => {
 });
 
 describe("proxy pass-through", () => {
-  it.each(["/", "/not-found", "/favicon.ico", "/a/b"])(
+  it.each(["/", "/not-found", "/favicon.ico", "/robots.txt", "/a/b"])(
     "lets %s reach the app",
     async (path) => {
       expect(passesThrough(await request(path).res)).toBe(true);
