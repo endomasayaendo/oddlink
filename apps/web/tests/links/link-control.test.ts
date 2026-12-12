@@ -11,6 +11,7 @@ import {
   disableLink,
   enableLink,
   LOG_DELETE_BATCH,
+  LOG_DELETE_LOCK_SPACE,
   type Principal,
 } from "@/lib/links/link-control";
 import { type LinkActor, linkState } from "@/lib/links/link-state";
@@ -318,7 +319,8 @@ describe("deleteLink tombstone", () => {
 
 describe("deleteLink commits the tombstone before removing logs (#176)", () => {
   // A transaction-scoped advisory lock the log DELETE takes first, so the test decides how long the
-  // log removal lasts.
+  // log removal lasts. Single-bigint key: deleteLink's own per-link lock uses the two-int form, a
+  // separate key space, so the two never collide.
   const HOLD = 176;
 
   afterEach(async () => {
@@ -337,6 +339,10 @@ describe("deleteLink commits the tombstone before removing logs (#176)", () => {
     `);
   }
 
+  // Must finish within DELETE_TIMEOUTS' 5s lock_timeout: the log DELETE waits for HOLD as a lock and
+  // gives up after that long. On the old code (one transaction holding the link's row lock while it
+  // removed the logs) the redirects below wait for that row lock, so the test fails by timeout
+  // (vitest's 5s test timeout or the redirects' 5s statement timeout, whichever fires first).
   it("redirects to that link and to others do not wait while its logs are removed", async () => {
     await setup("active");
     await beforeLogDeletes(`PERFORM pg_advisory_xact_lock(${HOLD});`);
@@ -356,7 +362,7 @@ describe("deleteLink commits the tombstone before removing logs (#176)", () => {
       // More redirects to the link than the pool has connections, then one to another link. Had the
       // delete still held the link's row lock, each would wait for it on a pool connection and none of
       // these would finish before the lock is released below.
-      const max = db.$client.options.max ?? 10;
+      const max = db.$client.options.max;
       const hits = await Promise.all([
         ...Array.from({ length: max }, () => db.execute(redirectStatement(CODE))),
         db.execute(redirectStatement(BYSTANDER)),
@@ -375,6 +381,27 @@ describe("deleteLink commits the tombstone before removing logs (#176)", () => {
 
     expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
     expect(await readRow(BYSTANDER)).toMatchObject({ summary: "active", accessCount: LOGS + 1, logs: LOGS + 1 });
+  });
+
+  it("waits for another delete of the same link to finish its log batch, then removes every log left", async () => {
+    await setup("active");
+    const { id } = (await readRow(CODE))!;
+    const holder = new Client({ connectionString: process.env.DATABASE_URL });
+    await holder.connect();
+    try {
+      // Stands in for another deleteLink of this link in the middle of a log batch.
+      await holder.query("SELECT pg_advisory_lock($1::int, ($2::bigint % 2147483648)::int)", [LOG_DELETE_LOCK_SPACE, id]);
+      const deleting = deleteLink(CODE, { actor: "operator" });
+      await waitForLockWait(await backendPid(holder));
+      // Committed while the delete waits; its DELETE must not use a snapshot from before the wait.
+      await db.insert(accessLog).values(Array.from({ length: 3 }, () => ({ urlMappingId: id })));
+      await holder.query("SELECT pg_advisory_unlock($1::int, ($2::bigint % 2147483648)::int)", [LOG_DELETE_LOCK_SPACE, id]);
+      expect(await deleting).toEqual(ok(true));
+    } finally {
+      await holder.end();
+    }
+    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
+    await expectInvariants();
   });
 
   it("a delete interrupted while removing logs leaves the link deleted, and running it again removes the rest", async () => {
@@ -422,7 +449,7 @@ describe("deleteLink commits the tombstone before removing logs (#176)", () => {
   });
 });
 
-describe("deleteLink timeouts", () => {
+describe("deleteLink log removal timeouts", () => {
   // Far below how long the slowed log DELETE takes, standing in for the pool's statement timeout.
   const TIGHT = "100ms";
 
@@ -475,13 +502,15 @@ describe("deleteLink timeouts", () => {
     expect(await readRow(CODE)).toMatchObject({ summary: "active", logs: LOGS });
   });
 
-  it("completes when the log DELETE outlasts the statement timeout the transaction started with", async () => {
+  it("completes when a log DELETE batch outlasts the statement timeout its transaction started with", async () => {
     await setup("active");
     await slowLogDeletes();
     const seen = tightTransactions();
 
     expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
 
+    // One transaction, the only log batch: the tombstone is a statement of its own outside
+    // db.transaction, under the pool's statement timeout.
     expect(seen).toEqual([{ statement_timeout: "5min", lock_timeout: "5s" }]);
     expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
     await expectInvariants();
@@ -492,7 +521,7 @@ describe("deleteLink timeouts", () => {
     await deleteLink(CODE, { actor: "operator" });
 
     const pool = db.$client;
-    // Holding as many clients as the pool has checks every connection, including the one used above.
+    // Holding as many clients as the pool has checks every connection, including those used above.
     const clients = await Promise.all(Array.from({ length: pool.totalCount }, () => pool.connect()));
     try {
       for (const client of clients) {
