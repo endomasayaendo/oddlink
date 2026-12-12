@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { rebuildDailyAccessCounts } from "@/lib/analytics/daily-access-counts";
 import { db } from "@/lib/db";
-import { urlMappings } from "@/lib/db/schema";
+import { accessLog, urlMappings } from "@/lib/db/schema";
 import { dailyRows, expectDailyCountsMatchLogs, logsByDay } from "../utils/access-log";
 import { freezeDbClock } from "../utils/db-clock";
 import { resetUrlTables } from "../utils/reset-db";
@@ -89,5 +89,44 @@ describe("daily counts under another APP_TIME_ZONE", () => {
 
     expect(await (await inZone("America/Los_Angeles")).rebuildDailyAccessCounts()).toMatchObject({ skipped: [] });
     expect(await days()).toEqual(LOS_ANGELES_DAYS);
+  });
+  /*
+   * Yesterday (the recent step's first day) starting at a transition that turns the clocks back
+   * through midnight. Postgres converts that midnight with the offset after the change, later than
+   * the day's real first instant, so the recent step must start reading earlier than that.
+   */
+  it.each([
+    {
+      // +11 until 03:00 local on Mar 9, then back to 00:00 at +08: Postgres puts midnight at 16:00
+      // UTC, three hours after the day began.
+      zone: "Antarctica/Casey",
+      now: "2023-03-10T03:00:00Z",
+      clicks: [
+        "2023-03-08T12:59:59Z", // Mar 8, 23:59:59 (+11), in the history step
+        "2023-03-08T13:00:00Z", // Mar 9, 00:00 (+11): the first instant of yesterday
+        "2023-03-08T15:59:59Z", // Mar 9, 02:59:59 (+11)
+        "2023-03-08T16:00:00Z", // Mar 9, 00:00 (+08), the midnight Postgres computes
+        "2023-03-10T02:00:00Z", // Mar 10, today
+      ],
+      expected: ["2023-03-08:1", "2023-03-09:3", "2023-03-10:1"],
+    },
+    {
+      // 01:00 CDT back to 00:00 CST on Nov 1: midnight is at 05:00 UTC for Postgres, 04:00 in fact.
+      zone: "America/Havana",
+      now: "2037-11-02T12:00:00Z",
+      clicks: ["2037-11-01T03:59:59Z", "2037-11-01T04:00:00Z", "2037-11-01T04:59:59Z", "2037-11-01T05:00:00Z"],
+      expected: ["2037-10-31:1", "2037-11-01:3"],
+    },
+  ])("counts the first hours of yesterday when it starts at a clock change ($zone)", async ({ zone, now, clicks, expected }) => {
+    const [{ id }] = await db
+      .insert(urlMappings)
+      .values({ shortCode: "transition-code", originalUrl: "https://example.com/", expiresAt: null })
+      .returning({ id: urlMappings.id });
+    await db.insert(accessLog).values(clicks.map((at) => ({ urlMappingId: id, accessedAt: new Date(at) })));
+    await freezeDbClock(now);
+
+    expect(await (await inZone(zone)).rebuildDailyAccessCounts()).toMatchObject({ links: 1, clicks: clicks.length, skipped: [] });
+    expect(await days()).toEqual(expected);
+    await expectDailyCountsMatchLogs(zone);
   });
 });

@@ -25,10 +25,17 @@ export type RebuildResult = { links: number; days: number; clicks: number; skipp
 export type RebuildOptions = {
   /** Links read per keyset page of url_mappings. */
   batchSize?: number;
-  /** Tries per step of one link when that step fails on a lock (timeout or deadlock). */
+  /**
+   * Tries per step of one link when that step fails on a lock (timeout or deadlock) or collides
+   * with another rebuild (unique violation).
+   */
   attempts?: number;
   /** The wait before retry n is n times this. */
   retryDelayMs?: number;
+  /** Called after every `progressEvery` links visited, with how many so far and the totals so far. */
+  onProgress?: (visited: number, sofar: RebuildResult) => void;
+  /** Links visited between two `onProgress` calls. */
+  progressEvery?: number;
 };
 
 /** Thrown when a failure that is not about one link (a lost connection, say) stops the rebuild. */
@@ -42,8 +49,9 @@ export class RebuildAbortedError extends Error {
   }
 }
 
-// 55P03 lock_not_available (lock_timeout), 40P01 deadlock_detected: worth another try.
-const RETRIED = new Set(["55P03", "40P01"]);
+// 55P03 lock_not_available (lock_timeout), 40P01 deadlock_detected, 23505 unique_violation (another
+// rebuild inserted the same day of the same link first; see below): worth another try.
+const RETRIED = new Set(["55P03", "40P01", "23505"]);
 // 57014 query_canceled (statement_timeout) is about that one link's size: skipped, not retried.
 const SKIPPED = new Set([...RETRIED, "57014"]);
 
@@ -61,8 +69,10 @@ const SKIPPED = new Set([...RETRIED, "57014"]);
  *
  * 1. History, days before C. `FOR KEY SHARE` on the link's url_mappings row, which conflicts only
  *    with `FOR UPDATE` (deleteLink, disableLink and enableLink of this link); redirects lock the row
- *    `FOR NO KEY UPDATE` and keep running. Deletes the link's rows before C and inserts its
- *    access_log grouped by day before C (through the (url_mapping_id, accessed_at) index).
+ *    `FOR NO KEY UPDATE` and keep running. (While this lock is held, each redirect to the link
+ *    creates a MultiXact for the row's two lockers; harmless at this scale.) Deletes the link's
+ *    rows before C and inserts its access_log grouped by day before C (through the
+ *    (url_mapping_id, accessed_at) index).
  *    Meanwhile redirects write only days >= C: a redirect's day is that of its own `now()`, each
  *    redirect is one statement under the pool's 5-second statement timeout, and the app cuts days in
  *    the same zone, so none still in flight began before yesterday. Every log row before C is
@@ -74,8 +84,9 @@ const SKIPPED = new Set([...RETRIED, "57014"]);
  *    redirects after it add their own +1 to the rebuilt rows: nothing is counted twice or lost.
  *
  * So the long part (a busy link's whole history) never holds up its redirects. The part that does
- * reads about two days of that one link's log; redirects to other links never wait. Between the two
- * commits the analytics page may show the link's older days rebuilt and its recent days not yet.
+ * reads that one link's log from a few hours before day C began (see RECENT_MARGIN) to now: at most
+ * about two days and a quarter. Redirects to other links never wait. Between the two commits the
+ * analytics page may show the link's older days rebuilt and its recent days not yet.
  *
  * A tombstone (deleted link) found by either step gets all its daily rows deleted and is not
  * rebuilt; deleteLink removes them itself too, so tombstones keep none.
@@ -83,19 +94,26 @@ const SKIPPED = new Set([...RETRIED, "57014"]);
  * No deadlock with the other writers of daily rows (redirects, deleteLink): each of them, and each
  * step here, locks the link's url_mappings row before it touches that link's daily rows, and the
  * only of these row locks that do not conflict (step 1 alongside a redirect or a step 2) write
- * disjoint days. Two rebuilds running at once may collide on a link across midnight; that link then
- * fails or is retried, and a rerun fixes it.
+ * disjoint days. Two rebuilds running at once can collide on a link at any time, not only across
+ * midnight: both may be in step 1 of the same link (two KEY SHARE locks do not conflict), and the
+ * second to insert a day then waits for the first and fails with a unique violation (23505), or on
+ * its lock timeout. Across midnight their cutoffs differ, so a step 1 can also meet the other's
+ * step 2. Such a step is retried like a lock timeout, and a rerun fixes a link that stays skipped.
+ * No session advisory lock keeps two runs apart: it is not reliable behind a pooler in transaction
+ * mode.
  *
- * A step that cannot get its lock within LOCK_TIMEOUT, or hits a deadlock, is retried up to
- * `attempts` times. After that, or when a step exceeds its statement timeout, the link is listed in
- * `skipped` (keeping its old counts, or with only its older days rebuilt if step 1 committed) and
- * the others go on; a rerun fixes it. Any other failure stops the run with RebuildAbortedError, and
- * links already rebuilt keep their new counts.
+ * A step that cannot get its lock within LOCK_TIMEOUT, hits a deadlock or collides with another
+ * rebuild is retried up to `attempts` times. After that, or when a step exceeds its statement
+ * timeout, the link is listed in `skipped` (keeping its old counts, or with only its older days
+ * rebuilt if step 1 committed) and the others go on; a rerun fixes it. Any other failure stops the run with RebuildAbortedError, and
+ * links already rebuilt keep their new counts. A link whose row is gone by the time a step reads it
+ * (link rows are never deleted, so only by hand) is left alone and not counted.
  */
 export async function rebuildDailyAccessCounts(options: RebuildOptions = {}): Promise<RebuildResult> {
-  const { batchSize = 1000, attempts = 3, retryDelayMs = 100 } = options;
+  const { batchSize = 1000, attempts = 3, retryDelayMs = 100, onProgress, progressEvery = 500 } = options;
   const result: RebuildResult = { links: 0, days: 0, clicks: 0, skipped: [] };
   let after = 0;
+  let visited = 0;
   try {
     for (;;) {
       const { rows } = await db.execute<{ id: string; short_code: string; has_rows: boolean }>(sql`
@@ -114,6 +132,7 @@ export async function rebuildDailyAccessCounts(options: RebuildOptions = {}): Pr
         } else if (outcome.kind === "skipped") {
           result.skipped.push({ shortCode: row.short_code, code: outcome.code });
         }
+        if (++visited % progressEvery === 0) onProgress?.(visited, { ...result, skipped: [...result.skipped] });
       }
       if (rows.length < batchSize) return result;
       after = Number(rows[rows.length - 1].id);
@@ -124,8 +143,9 @@ export async function rebuildDailyAccessCounts(options: RebuildOptions = {}): Pr
 }
 
 type Totals = { days: number; clicks: number };
-type LinkOutcome = ({ kind: "rebuilt" } & Totals) | { kind: "tombstone" } | { kind: "skipped"; code: string };
-type StepResult = { kind: "tombstone" } | ({ kind: "rebuilt" } & Totals);
+// "missing": the link's url_mappings row is gone (only possible by hand); nothing to do.
+type LinkOutcome = ({ kind: "rebuilt" } & Totals) | { kind: "tombstone" } | { kind: "missing" } | { kind: "skipped"; code: string };
+type StepResult = { kind: "tombstone" } | { kind: "missing" } | ({ kind: "rebuilt" } & Totals);
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 async function rebuildLink(id: number, attempts: number, retryDelayMs: number): Promise<LinkOutcome> {
@@ -138,13 +158,15 @@ async function rebuildLink(id: number, attempts: number, retryDelayMs: number): 
           SELECT ${linkState} = 'deleted' AS deleted, to_char(${accessDay(sql`now()`)} - 1, 'YYYY-MM-DD') AS cutoff
           FROM url_mappings WHERE id = ${id} FOR KEY SHARE
         `);
-        if (rows[0].deleted) return removeAll(tx, id);
-        cutoff = rows[0].cutoff;
+        const link = rows[0];
+        if (!link) return { kind: "missing" };
+        if (link.deleted) return removeAll(tx, id);
+        cutoff = link.cutoff;
         await tx.execute(sql`DELETE FROM daily_access_counts WHERE url_mapping_id = ${id} AND day < ${cutoff}::date`);
         return insertCounts(tx, id, sql`${accessDay(sql`accessed_at`)} < ${cutoff}::date`);
       }),
     );
-    if (history.kind === "tombstone") return history;
+    if (history.kind !== "rebuilt") return history;
 
     const recent = await withRetries(attempts, retryDelayMs, () =>
       db.transaction(async (tx): Promise<StepResult> => {
@@ -152,15 +174,14 @@ async function rebuildLink(id: number, attempts: number, retryDelayMs: number): 
         const { rows } = await tx.execute<{ deleted: boolean }>(sql`
           SELECT ${linkState} = 'deleted' AS deleted FROM url_mappings WHERE id = ${id} FOR NO KEY UPDATE
         `);
-        if (rows[0].deleted) return removeAll(tx, id);
+        const link = rows[0];
+        if (!link) return { kind: "missing" };
+        if (link.deleted) return removeAll(tx, id);
         await tx.execute(sql`DELETE FROM daily_access_counts WHERE url_mapping_id = ${id} AND day >= ${cutoff}::date`);
-        // The accessed_at bound only lets the index skip the link's older rows. No zone is a day or
-        // more off UTC, so an access on local day C or later is after (C - 1) 00:00 UTC.
-        const recentDays = sql`accessed_at > ((${cutoff}::date - 1)::timestamp AT TIME ZONE 'UTC')`;
-        return insertCounts(tx, id, sql`${recentDays} AND ${accessDay(sql`accessed_at`)} >= ${cutoff}::date`);
+        return insertCounts(tx, id, sql`${recentAccesses(cutoff)} AND ${accessDay(sql`accessed_at`)} >= ${cutoff}::date`);
       }),
     );
-    if (recent.kind === "tombstone") return recent;
+    if (recent.kind !== "rebuilt") return recent;
     return { kind: "rebuilt", days: history.days + recent.days, clicks: history.clicks + recent.clicks };
   } catch (err) {
     const code = errorCode(err);
@@ -187,7 +208,32 @@ async function insertCounts(tx: Tx, id: number, filter: SQL): Promise<StepResult
     )
     SELECT count(*)::int AS days, coalesce(sum(count), 0)::text AS clicks FROM rebuilt
   `);
-  return { kind: "rebuilt", days: rows[0].days, clicks: Number(rows[0].clicks) };
+  // An aggregate always returns one row; the guard only keeps a surprise from becoming a TypeError.
+  const totals = rows[0];
+  return { kind: "rebuilt", days: totals?.days ?? 0, clicks: Number(totals?.clicks ?? 0) };
+}
+
+/**
+ * How much earlier than local midnight, as Postgres converts it, step 2 starts reading. Postgres
+ * turns a local time into an instant with one of the two UTC offsets in force on either side of a
+ * transition near it, so when a transition falls at local midnight it can land up to that
+ * transition's shift after the day's real first instant (when the day began under the other one).
+ * Since 1970 no transition at a local midnight has shifted any zone by more than 3 hours
+ * (Antarctica/Casey, 2010 to 2023; checked for every zone in pg_timezone_names and every day
+ * 1970-2037, where most such cases are a 1-hour DST change, as in America/Havana and
+ * Atlantic/Azores). Six hours leaves room for a larger change and only adds a quarter of a day to
+ * what step 2 reads.
+ */
+const RECENT_MARGIN = "6 hours";
+
+/**
+ * A lower bound on accessed_at for the accesses on local day `cutoff` or later, so the index skips
+ * the link's older rows. Only a bound: the day itself is still filtered with accessDay. Were the
+ * offset at the start of day C ever to change by more than RECENT_MARGIN, step 2 would miss that
+ * day's first accesses; the rebuild a day later counts them in step 1, which has no time bound.
+ */
+function recentAccesses(cutoff: string): SQL {
+  return sql`accessed_at >= ((${cutoff}::date::timestamp AT TIME ZONE ${APP_TIME_ZONE}) - ${RECENT_MARGIN}::interval)`;
 }
 
 async function withRetries<T>(attempts: number, retryDelayMs: number, run: () => Promise<T>): Promise<T> {
@@ -209,19 +255,34 @@ async function withRetries<T>(attempts: number, retryDelayMs: number, run: () =>
 const LOCK_TIMEOUT = "1s";
 
 /**
+ * Each step holds the link's row lock across several round trips to the client (the locking
+ * SELECT, the DELETE, the INSERT, then COMMIT), and statement_timeout does not count the time
+ * between them. idle_in_transaction_session_timeout does: if the client stalls between two
+ * statements for longer, Postgres ends the session, which rolls the step back and frees the row.
+ * The step's next query then fails and the run stops with RebuildAbortedError; links already
+ * rebuilt keep their new counts.
+ *
  * Step 1 holds up no redirects, so it may run long on a link with a big history; five minutes still
- * ends a runaway statement. `set_config(..., true)` is `SET LOCAL`, as in link-control: both revert
- * when the transaction ends, so the connection returns to the pool with its usual timeouts.
+ * ends a runaway statement, and 30 seconds of client silence ends a stalled one. `set_config(...,
+ * true)` is `SET LOCAL`, as in link-control: all three revert when the transaction ends, so the
+ * connection returns to the pool with its usual timeouts.
  */
 const HISTORY_TIMEOUTS = sql`
-  SELECT set_config('statement_timeout', '5min', true), set_config('lock_timeout', ${LOCK_TIMEOUT}, true)
+  SELECT set_config('statement_timeout', '5min', true), set_config('lock_timeout', ${LOCK_TIMEOUT}, true),
+    set_config('idle_in_transaction_session_timeout', '30s', true)
 `;
 
 /**
  * Step 2 holds the link's redirects back, and each of them fails at its own 5-second statement
- * timeout. Its DELETE touches a few rows and its INSERT reads about two days of the link's log, so
- * a redirect waits at most about LOCK_TIMEOUT plus two of these statement timeouts.
+ * timeout. While it holds the row it makes two statements (its DELETE touches a few rows and its
+ * INSERT reads at most about two days and a quarter of the link's log) and three round trips
+ * (after the lock, after the DELETE, after the INSERT before COMMIT). A redirect that queued behind
+ * the step's own lock wait therefore waits at most LOCK_TIMEOUT, plus two of these statement
+ * timeouts, plus three of these idle timeouts: about 7 seconds in the worst case, past which such
+ * redirects fail on their own timeout (503) rather than wait longer. In practice each round trip
+ * takes milliseconds and the statements far less than their limit.
  */
 const RECENT_TIMEOUTS = sql`
-  SELECT set_config('statement_timeout', '1500ms', true), set_config('lock_timeout', ${LOCK_TIMEOUT}, true)
+  SELECT set_config('statement_timeout', '1500ms', true), set_config('lock_timeout', ${LOCK_TIMEOUT}, true),
+    set_config('idle_in_transaction_session_timeout', '1s', true)
 `;

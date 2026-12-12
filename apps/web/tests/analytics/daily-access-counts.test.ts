@@ -1,10 +1,11 @@
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Client } from "pg";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { rebuildDailyAccessCounts, type RebuildResult } from "@/lib/analytics/daily-access-counts";
 import { getAnalytics } from "@/lib/analytics/get-analytics";
 import { db } from "@/lib/db";
+import { errorCode } from "@/lib/db/error-code";
 import { accessLog, dailyAccessCounts, urlMappings } from "@/lib/db/schema";
 import { deleteLink } from "@/lib/links/link-control";
 import { redirectStatement, resolveShortCode } from "@/lib/links/resolve-link";
@@ -252,6 +253,107 @@ describe("rebuildDailyAccessCounts", () => {
     await expectDailyCountsMatchLogs();
   });
 
+  it("skips a link that collides with another rebuild on every try", async () => {
+    await insertLink("collide-code");
+    await resolveShortCode("collide-code");
+    // 23505: unique_violation, as when another rebuild inserted the same day first.
+    const collision = Object.assign(new Error("duplicate key value violates unique constraint"), { code: "23505" });
+    const spy = vi.spyOn(db, "transaction").mockRejectedValue(new Error("Failed query: INSERT ...", { cause: collision }));
+    try {
+      expect(await rebuildDailyAccessCounts({ retryDelayMs: 1 })).toEqual({
+        links: 0,
+        days: 0,
+        clicks: 0,
+        skipped: [{ shortCode: "collide-code", code: "23505" }],
+      });
+      // Retried like a lock timeout: three tries of the history step.
+      expect(spy).toHaveBeenCalledTimes(3);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("leaves alone a link whose row is gone by the time it is visited", async () => {
+    const live = await insertLink("live-code");
+    await resolveShortCode("live-code");
+    const page = db.execute.bind(db);
+    // The first page lists a link that no longer exists (link rows are only ever removed by hand)
+    // before the real one.
+    const spy = vi.spyOn(db, "execute").mockImplementationOnce((async (query: Parameters<typeof db.execute>[0]) => {
+      const { rows } = await page<{ id: string; short_code: string; has_rows: boolean }>(query);
+      return { rows: [{ id: "999999999", short_code: "ghost-code", has_rows: true }, ...rows] };
+    }) as typeof db.execute);
+    try {
+      expect(await rebuildDailyAccessCounts()).toEqual(rebuilt(1, 1, 1));
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await dailyRows()).map((row) => row.url_mapping_id)).toEqual([String(live.id)]);
+  });
+
+  it("reports progress every progressEvery links visited, with the totals so far", async () => {
+    // One day for every click, whenever the test runs.
+    await freezeDbClock("2026-03-01T03:00:00Z");
+    for (let i = 0; i < 5; i++) {
+      await insertLink(`progress-code-${i}`);
+      await resolveShortCode(`progress-code-${i}`);
+    }
+    await insertLink("progress-code-unvisited");
+    const calls: [number, RebuildResult][] = [];
+    expect(await rebuildDailyAccessCounts({ batchSize: 2, progressEvery: 2, onProgress: (n, sofar) => calls.push([n, sofar]) })).toEqual(
+      rebuilt(5, 5, 5),
+    );
+    expect(calls).toEqual([
+      [2, rebuilt(2, 2, 2)],
+      [4, rebuilt(4, 4, 4)],
+    ]);
+  });
+
+  describe("step timeouts", () => {
+    type Settings = { statement_timeout: string; lock_timeout: string; idle_in_transaction_session_timeout: string };
+    const SETTINGS =
+      "SELECT current_setting('statement_timeout') AS statement_timeout, current_setting('lock_timeout') AS lock_timeout," +
+      " current_setting('idle_in_transaction_session_timeout') AS idle_in_transaction_session_timeout";
+
+    it("sets statement, lock and idle-in-transaction timeouts in each step, and returns connections without them", async () => {
+      await insertLink("timeouts-code");
+      await resolveShortCode("timeouts-code");
+      const seen: Settings[] = [];
+      const transaction = db.transaction.bind(db);
+      // Records the timeouts in effect at the end of each step, just before it commits.
+      const spy = vi.spyOn(db, "transaction").mockImplementation(((fn: Parameters<typeof db.transaction>[0]) =>
+        transaction(async (tx) => {
+          const result = await fn(tx);
+          seen.push((await tx.execute<Settings>(sql.raw(SETTINGS))).rows[0]);
+          return result;
+        })) as typeof db.transaction);
+      try {
+        expect(await rebuildDailyAccessCounts()).toEqual(rebuilt(1, 1, 1));
+      } finally {
+        spy.mockRestore();
+      }
+
+      expect(seen).toEqual([
+        // History: may run long, holds up no redirect.
+        { statement_timeout: "5min", lock_timeout: "1s", idle_in_transaction_session_timeout: "30s" },
+        // Recent days: holds the link's redirects back.
+        { statement_timeout: "1500ms", lock_timeout: "1s", idle_in_transaction_session_timeout: "1s" },
+      ]);
+
+      const pool = db.$client;
+      // Holding as many clients as the pool has checks every connection, including the ones used above.
+      const clients = await Promise.all(Array.from({ length: pool.totalCount }, () => pool.connect()));
+      try {
+        for (const client of clients) {
+          const { rows } = await client.query<Settings>(SETTINGS);
+          expect(rows[0]).toEqual({ statement_timeout: "5s", lock_timeout: "0", idle_in_transaction_session_timeout: "0" });
+        }
+      } finally {
+        for (const client of clients) client.release();
+      }
+    });
+  });
+
   /*
    * Concurrency. These tests rely on: a trigger that sleeps in one kind of DELETE making a step of
    * the rebuild (or deleteLink) slow, while the transaction holds its row lock; pg_stat_activity
@@ -358,6 +460,66 @@ describe("rebuildDailyAccessCounts", () => {
       expect(await Promise.all(waiting)).toEqual([1, 1, 1]);
       await expectDailyCountsMatchLogs();
       expect(await totalClicks()).toBe(6);
+    });
+
+    it("skips a link whose recent step exceeds its statement timeout, keeping its rebuilt history; its redirect still goes through", async () => {
+      const link = await insertLink("slow-recent-code");
+      // Today is Feb 10 in Tokyo: OLD_ACCESS is in the history step, the redirect below in the recent one.
+      await freezeDbClock("2026-02-10T03:00:00Z");
+      await db.insert(accessLog).values({ urlMappingId: link.id, accessedAt: OLD_ACCESS });
+      // Stale rows on both sides of the cutoff.
+      await db.insert(dailyAccessCounts).values([
+        { urlMappingId: link.id, day: "2020-01-01", count: 9 },
+        { urlMappingId: link.id, day: "2026-02-10", count: 7 },
+      ]);
+      // Longer than the recent step's 1.5-second statement timeout.
+      await slowDeletes("daily_access_counts", RECENT_DELETE, 2);
+
+      const rebuilding = started(rebuildDailyAccessCounts());
+      const rebuildPid = await pidRunning(RECENT_DELETE);
+      const redirect = started(redirectOwn("slow-recent-code"));
+      await waitForLockWait(rebuildPid);
+
+      // 57014: query_canceled (statement timeout); skipped at once, not retried.
+      expect(await rebuilding).toEqual({ links: 0, days: 0, clicks: 0, skipped: [{ shortCode: "slow-recent-code", code: "57014" }] });
+      // The redirect waited for the row, then counted once the step rolled back.
+      expect(await redirect).toBe(1);
+      expect((await dailyRows()).map((row) => `${row.day}:${row.count}`)).toEqual([
+        "2020-01-01:1", // rebuilt by the history step, which committed
+        "2026-02-10:8", // left as it was, plus the redirect's own click
+      ]);
+    });
+
+    it("retries a link whose history step collides with another rebuild's (unique violation)", async () => {
+      const link = await insertLink("collide-code");
+      await db.insert(accessLog).values({ urlMappingId: link.id, accessedAt: OLD_ACCESS });
+      // Another rebuild in its history step of the same link: KEY SHARE, as ours takes, and the day
+      // inserted but not yet committed.
+      const other = await connect();
+      await other.query("BEGIN");
+      await other.query("SELECT 1 FROM url_mappings WHERE id = $1 FOR KEY SHARE", [link.id]);
+      await other.query("INSERT INTO daily_access_counts (url_mapping_id, day, count) VALUES ($1, '2020-01-01', 1)", [link.id]);
+
+      const failures: (string | undefined)[] = [];
+      const transaction = db.transaction.bind(db);
+      const spy = vi.spyOn(db, "transaction").mockImplementation(((fn: Parameters<typeof db.transaction>[0]) =>
+        transaction(fn).catch((err: unknown) => {
+          failures.push(errorCode(err));
+          throw err;
+        })) as typeof db.transaction);
+      try {
+        const rebuilding = started(rebuildDailyAccessCounts({ retryDelayMs: 10 }));
+        // Our INSERT waits on the other's uncommitted row (well within its 1-second lock timeout).
+        await waitForLockWait(await backendPid(other));
+        await other.query("COMMIT");
+
+        // The first try fails with 23505 once the other commits; the second deletes its row and inserts.
+        expect(await rebuilding).toEqual(rebuilt(1, 1, 1));
+        expect(failures).toEqual(["23505"]);
+      } finally {
+        spy.mockRestore();
+      }
+      await expectDailyCountsMatchLogs();
     });
 
     it("loses or doubles no click while redirects to one link race repeated rebuilds", async () => {
