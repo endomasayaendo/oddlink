@@ -43,11 +43,17 @@ describe("row level security", () => {
     expect(tables.filter((t) => t.policies > 0).map((t) => t.name)).toEqual([]);
   });
 
-  it("lets the owner read and write but shows a non-owner role nothing", async () => {
+  it("lets the superuser/owner read and write but shows a probe role nothing", async () => {
     const tables = (await publicTables()).map((t) => t.name);
-    // A throwaway role, granted what Supabase grants anon on public tables. CREATE ROLE is
-    // transactional, so the rollback below removes the role, its grants and the rows together.
-    const role = quoteIdent(`oddlink_rls_probe_${randomBytes(6).toString("hex")}`);
+    // The tables this test inserts into, plus a word table the migrations seed. Other tables may be
+    // empty (for example, future auth tables), so only these must show rows to the owner.
+    const seeded = ["access_log", "rate_limits", "url_mappings", "adjectives"];
+    // Locally and in CI the app connects as a superuser, which bypasses RLS whether or not it owns
+    // the tables; the next test covers a plain owner. The probe is a throwaway role granted the DML
+    // the Data API can issue on public tables. CREATE ROLE is transactional, so the rollback below
+    // removes the role, its grants and the rows together.
+    const roleName = `oddlink_rls_probe_${randomBytes(6).toString("hex")}`;
+    const role = quoteIdent(roleName);
     const ownerCounts: Record<string, number> = {};
     const probeCounts: Record<string, number> = {};
     let deleted = -1;
@@ -66,7 +72,7 @@ describe("row level security", () => {
         await tx.execute(sql.raw(`GRANT USAGE ON SCHEMA public TO ${role}`));
         await tx.execute(sql.raw(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${role}`));
 
-        for (const table of tables) {
+        for (const table of seeded) {
           const { rows } = await tx.execute<{ n: number }>(sql.raw(`SELECT count(*)::int AS n FROM ${quoteIdent(table)}`));
           ownerCounts[table] = rows[0].n;
         }
@@ -89,13 +95,49 @@ describe("row level security", () => {
         if (!(error instanceof Rollback)) throw error;
       });
 
-    for (const table of tables) expect(ownerCounts[table], table).toBeGreaterThan(0);
+    expect(tables).toEqual(expect.arrayContaining(seeded));
+    for (const table of seeded) expect(ownerCounts[table], table).toBeGreaterThan(0);
     expect(probeCounts).toEqual(Object.fromEntries(tables.map((t) => [t, 0])));
     expect(deleted).toBe(0);
-    // 42501: new row violates row-level security policy.
-    expect(insertError).toMatchObject({ cause: { code: "42501" } });
+    // 42501 is also plain "permission denied", so check that RLS is what refused the row.
+    expect(insertError).toMatchObject({
+      cause: { code: "42501", message: expect.stringMatching(/row-level security/) },
+    });
 
-    const { rows } = await db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM pg_roles WHERE rolname LIKE 'oddlink_rls_probe_%'`);
+    const { rows } = await db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM pg_roles WHERE rolname = ${roleName}`);
+    expect(rows[0].n).toBe(0);
+  });
+
+  it("lets a non-superuser owner read its own table with RLS enabled and not forced", async () => {
+    // What the app relies on in production with a dedicated role: owning a table bypasses its RLS.
+    const roleName = `oddlink_rls_owner_${randomBytes(6).toString("hex")}`;
+    const role = quoteIdent(roleName);
+    let privileges: { rolsuper: boolean; rolbypassrls: boolean } | undefined;
+    let count = -1;
+
+    await db
+      .transaction(async (tx) => {
+        await tx.execute(sql.raw(`CREATE ROLE ${role} NOLOGIN NOSUPERUSER NOBYPASSRLS`));
+        await tx.execute(sql.raw(`SET LOCAL ROLE ${role}`));
+        privileges = (
+          await tx.execute<{ rolsuper: boolean; rolbypassrls: boolean }>(
+            sql`SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`,
+          )
+        ).rows[0];
+        await tx.execute(sql`CREATE TEMP TABLE rls_owner_probe (id int) ON COMMIT DROP`);
+        await tx.execute(sql`ALTER TABLE rls_owner_probe ENABLE ROW LEVEL SECURITY`);
+        await tx.execute(sql`INSERT INTO rls_owner_probe VALUES (1), (2)`);
+        count = (await tx.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM rls_owner_probe`)).rows[0].n;
+        throw new Rollback();
+      })
+      .catch((error) => {
+        if (!(error instanceof Rollback)) throw error;
+      });
+
+    expect(privileges).toEqual({ rolsuper: false, rolbypassrls: false });
+    expect(count).toBe(2);
+
+    const { rows } = await db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM pg_roles WHERE rolname = ${roleName}`);
     expect(rows[0].n).toBe(0);
   });
 });
