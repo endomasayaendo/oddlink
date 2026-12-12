@@ -12,7 +12,7 @@ const { issueAction, issueFormAction } = vi.hoisted(() => {
   const formFields = () => ({ name: "$ACTION_ID_issue", action: "", encType: "multipart/form-data", method: "POST", data: null });
   const issueFormAction = Object.assign(vi.fn<(prev: FormState, formData: FormData) => Promise<FormState>>(), {
     $$FORM_ACTION: formFields,
-    bind: (_this: unknown, ..._args: unknown[]) => Object.assign(() => {}, { $$FORM_ACTION: formFields }),
+    bind: () => Object.assign(() => {}, { $$FORM_ACTION: formFields }),
   });
   return { issueAction: vi.fn<(prev: IssueState, formData: FormData) => Promise<IssueState>>(), issueFormAction };
 });
