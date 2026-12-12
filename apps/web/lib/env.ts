@@ -1,4 +1,6 @@
+import { X509Certificate } from "node:crypto";
 import { z } from "zod";
+import { databaseHost, isLocalDatabaseHost, isLocalHost, tlsQueryParams } from "@/lib/db/connection-url";
 
 // Server-only: this reads `process.env` and the parsed result includes DATABASE_URL (a secret).
 // Never import it from a client component.
@@ -10,6 +12,12 @@ export type Env = {
   BASE_URL: string;
   /** Postgres connection string. Only guaranteed to be present in `runtime` mode. */
   DATABASE_URL: string | undefined;
+  /**
+   * PEM CA certificate(s) the database server certificate must chain to, normalized to plain PEM.
+   * Set: connect over TLS and verify the certificate and host name. Unset: connect without TLS,
+   * which is only accepted for a database on this machine.
+   */
+  DATABASE_CA_CERT: string | undefined;
   /** IANA time zone used for daily click counts. */
   APP_TIME_ZONE: string;
   /** Google Safe Browsing API key (secret). Only guaranteed to be present in `runtime` mode. */
@@ -34,7 +42,8 @@ const DEV_ISSUE_RATE_LIMIT_WINDOW_SECONDS = 60;
 /**
  * - `build`: `next build` (Next sets NEXT_PHASE during it, and build workers inherit it). CI builds
  *   without DATABASE_URL on purpose, so missing values are tolerated.
- * - `runtime`: `next start` or any other production process. Missing required values are errors.
+ * - `runtime`: `next start` or any other production process. Missing required values are errors,
+ *   and so are local URLs (see `ALLOW_LOCAL_PRODUCTION`).
  * - `lenient`: dev and tests. Missing values fall back to local defaults.
  *
  * The literal below is `PHASE_PRODUCTION_BUILD` from `next/constants`; it is inlined to keep this
@@ -44,6 +53,26 @@ export function resolveMode(source: EnvSource): EnvMode {
   if (source.NEXT_PHASE === "phase-production-build") return "build";
   if (source.NODE_ENV === "production") return "runtime";
   return "lenient";
+}
+
+/**
+ * Opt-in for running a production build on this machine (`next build && next start`), where
+ * BASE_URL and DATABASE_URL point to localhost. Only the exact value "1" enables it, and it is
+ * refused whenever Vercel's system variables are present, so it cannot weaken a real deployment.
+ */
+const ALLOW_LOCAL_PRODUCTION = "ALLOW_LOCAL_PRODUCTION";
+const LOCAL_HINT = `(${ALLOW_LOCAL_PRODUCTION}=1 allows this outside Vercel, for a local production run)`;
+
+// Vercel system variables, present in its Production and Preview deployments at build and runtime.
+function isOnVercel(source: EnvSource): boolean {
+  return Boolean(source.VERCEL || source.VERCEL_ENV);
+}
+
+/** True when `raw` is a connection string whose server is on this machine. */
+function isLocalDatabaseUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const host = databaseHost(raw);
+  return host !== undefined && isLocalDatabaseHost(host);
 }
 
 // Treat an empty string (`BASE_URL=` in a .env file) as unset.
@@ -88,8 +117,95 @@ const baseUrlValue = z.string().transform((raw, ctx) => {
 
 const databaseUrlValue = z
   .string()
-  // Deliberately not parsed with `new URL()`: a parse error message could echo the secret.
-  .regex(/^postgres(ql)?:\/\//, { error: "must start with postgres:// or postgresql://" });
+  // Shape only, via a regex: a parser's error message could echo the secret. The host checks
+  // parse it separately and discard any parse error.
+  .regex(/^postgres(ql)?:\/\//, { error: "must start with postgres:// or postgresql://" })
+  .superRefine((value, ctx) => {
+    // Only parameter names reach the message, never their values or the rest of the URL.
+    const params = tlsQueryParams(value);
+    if (params.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        message: `must not set TLS options in the query string (found: ${[...new Set(params)].join(", ")}); TLS is configured by DATABASE_CA_CERT`,
+      });
+    }
+  });
+
+const PEM_BLOCK = /-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----/g;
+
+/**
+ * Accepts PEM text (real newlines, or literal "\n" for single-line settings) or the PEM base64
+ * encoded as a whole. Returns the certificates as plain PEM. Messages never include the value.
+ */
+const caCertValue = z.string().transform((raw, ctx) => {
+  let pem = raw.trim();
+  if (!pem.includes("-----BEGIN")) {
+    const compact = pem.replace(/\s+/g, "");
+    pem = /^[A-Za-z0-9+/]+={0,2}$/.test(compact)
+      ? Buffer.from(compact, "base64").toString("utf8")
+      : "";
+  }
+  pem = pem.replace(/\\r\\n|\\n/g, "\n").replace(/\r\n/g, "\n");
+  if (/PRIVATE KEY-----/.test(pem)) {
+    ctx.addIssue({ code: "custom", message: "must not contain a private key" });
+    return z.NEVER;
+  }
+  const blocks = [...pem.matchAll(PEM_BLOCK)];
+  if (blocks.length === 0) {
+    ctx.addIssue({
+      code: "custom",
+      message: "must be a PEM certificate (-----BEGIN CERTIFICATE-----) or its base64 encoding",
+    });
+    return z.NEVER;
+  }
+  if (blocks.some((block) => block[1] !== "CERTIFICATE")) {
+    ctx.addIssue({ code: "custom", message: "must contain only CERTIFICATE blocks" });
+    return z.NEVER;
+  }
+  for (const [block] of blocks) {
+    try {
+      new X509Certificate(block);
+    } catch {
+      ctx.addIssue({ code: "custom", message: "contains a certificate that cannot be parsed" });
+      return z.NEVER;
+    }
+  }
+  return blocks.map(([block]) => block).join("\n") + "\n";
+});
+
+// Production-only rules, applied after the shape checks above. `allowLocal` lifts them.
+function productionBaseUrl(allowLocal: boolean) {
+  return z.string().superRefine((value, ctx) => {
+    if (allowLocal) return;
+    const url = new URL(value);
+    if (url.protocol !== "https:") {
+      ctx.addIssue({ code: "custom", message: `must use https in production ${LOCAL_HINT}` });
+    }
+    if (isLocalHost(url.hostname)) {
+      ctx.addIssue({
+        code: "custom",
+        message: `must not point to localhost or a loopback address in production ${LOCAL_HINT}`,
+      });
+    }
+  });
+}
+
+function productionDatabaseUrl(allowLocal: boolean) {
+  return z.string().superRefine((value, ctx) => {
+    const host = databaseHost(value);
+    if (host === undefined) {
+      ctx.addIssue({ code: "custom", message: "must be a valid connection URL" });
+      return;
+    }
+    if (allowLocal) return;
+    if (isLocalDatabaseHost(host)) {
+      ctx.addIssue({
+        code: "custom",
+        message: `must not point to localhost, a loopback address or a Unix socket in production ${LOCAL_HINT}`,
+      });
+    }
+  });
+}
 
 const timeZoneValue = z.string().refine(
   (value) => {
@@ -128,11 +244,22 @@ const positiveIntValue = z
       .max(INT4_MAX - 1, { error: "is too large" }),
   );
 
-function buildSchema(mode: EnvMode) {
+type SchemaContext = { onVercel: boolean; allowLocal: boolean; caOptional: boolean };
+
+function buildSchema(mode: EnvMode, { onVercel, allowLocal, caOptional }: SchemaContext) {
   const baseUrl =
-    mode === "runtime" ? requiredWhen(mode, "BASE_URL").pipe(baseUrlValue) : baseUrlValue;
+    mode === "runtime"
+      ? requiredWhen(mode, "BASE_URL").pipe(baseUrlValue).pipe(productionBaseUrl(allowLocal))
+      : baseUrlValue;
   const databaseUrl =
-    mode === "runtime" ? requiredWhen(mode, "DATABASE_URL").pipe(databaseUrlValue) : databaseUrlValue;
+    mode === "runtime"
+      ? requiredWhen(mode, "DATABASE_URL")
+          .pipe(databaseUrlValue)
+          .pipe(productionDatabaseUrl(allowLocal))
+      : databaseUrlValue;
+  const allowLocalProduction = z
+    .literal("1", { error: "must be 1 or unset" })
+    .refine(() => mode === "lenient" || !onVercel, { error: "must not be set on Vercel" });
 
   return z.object({
     BASE_URL: z.preprocess(
@@ -142,6 +269,19 @@ function buildSchema(mode: EnvMode) {
     DATABASE_URL: z.preprocess(
       emptyAsUnset,
       mode === "runtime" ? databaseUrl : databaseUrl.optional(),
+    ),
+    DATABASE_CA_CERT: z.preprocess(
+      emptyAsUnset,
+      mode === "runtime" && !caOptional
+        ? z
+            .string({
+              error: (issue) =>
+                issue.input === undefined
+                  ? `is required in production unless DATABASE_URL is local and ${ALLOW_LOCAL_PRODUCTION}=1 (DATABASE_CA_CERT is not set)`
+                  : "must be a string",
+            })
+            .pipe(caCertValue)
+        : caCertValue.optional(),
     ),
     APP_TIME_ZONE: z.preprocess(emptyAsUnset, timeZoneValue.default(DEFAULT_TIME_ZONE)),
     SAFE_BROWSING_API_KEY: z.preprocess(
@@ -168,6 +308,19 @@ function buildSchema(mode: EnvMode) {
         ? requiredWhen(mode, "ISSUE_RATE_LIMIT_WINDOW_SECONDS").pipe(positiveIntValue)
         : positiveIntValue.default(DEV_ISSUE_RATE_LIMIT_WINDOW_SECONDS),
     ),
+    [ALLOW_LOCAL_PRODUCTION]: z.preprocess(emptyAsUnset, allowLocalProduction.optional()),
+  }).superRefine((env, ctx) => {
+    // In every mode (dev servers and operator commands included), a database that is not on this
+    // machine is only reached over verified TLS, so the password never crosses the network in
+    // plain text. A host that cannot be read counts as remote.
+    if (env.DATABASE_URL === undefined || env.DATABASE_CA_CERT !== undefined) return;
+    const host = databaseHost(env.DATABASE_URL);
+    if (host !== undefined && isLocalDatabaseHost(host)) return;
+    ctx.addIssue({
+      code: "custom",
+      path: ["DATABASE_CA_CERT"],
+      message: "is required when DATABASE_URL points to a database on another machine (DATABASE_CA_CERT is not set)",
+    });
   });
 }
 
@@ -177,20 +330,29 @@ function buildSchema(mode: EnvMode) {
  * SAFE_BROWSING_API_KEY and RATE_LIMIT_SECRET are secrets.
  */
 export function parseEnv(source: EnvSource, mode: EnvMode): Env {
-  const result = buildSchema(mode).safeParse({
+  const onVercel = isOnVercel(source);
+  const allowLocal = mode === "runtime" && !onVercel && source[ALLOW_LOCAL_PRODUCTION] === "1";
+  // A local production run against the Docker Postgres may skip TLS; any other database may not.
+  const caOptional = allowLocal && isLocalDatabaseUrl(source.DATABASE_URL);
+  const result = buildSchema(mode, { onVercel, allowLocal, caOptional }).safeParse({
     BASE_URL: source.BASE_URL,
     DATABASE_URL: source.DATABASE_URL,
+    DATABASE_CA_CERT: source.DATABASE_CA_CERT,
     APP_TIME_ZONE: source.APP_TIME_ZONE,
     SAFE_BROWSING_API_KEY: source.SAFE_BROWSING_API_KEY,
     RATE_LIMIT_SECRET: source.RATE_LIMIT_SECRET,
     ISSUE_RATE_LIMIT_MAX: source.ISSUE_RATE_LIMIT_MAX,
     ISSUE_RATE_LIMIT_WINDOW_SECONDS: source.ISSUE_RATE_LIMIT_WINDOW_SECONDS,
+    [ALLOW_LOCAL_PRODUCTION]: source[ALLOW_LOCAL_PRODUCTION],
   });
   if (!result.success) {
     const lines = result.error.issues.map((issue) => `- ${issue.path.join(".")}: ${issue.message}`);
     throw new Error(`Invalid environment variables:\n${lines.join("\n")}`);
   }
-  return result.data as Env;
+  // The opt-in is validated above but is not part of Env.
+  return Object.fromEntries(
+    Object.entries(result.data).filter(([key]) => key !== ALLOW_LOCAL_PRODUCTION),
+  ) as Env;
 }
 
 let cached: Env | undefined;
