@@ -5,7 +5,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
 import { accessLog, urlMappings } from "@/lib/db/schema";
 import { issueShortUrl } from "@/lib/links/issue-link";
-import { type ControlResult, deleteLink, disableLink, enableLink, type Principal } from "@/lib/links/link-control";
+import {
+  type ControlResult,
+  deleteLink,
+  disableLink,
+  enableLink,
+  LOG_DELETE_BATCH,
+  type Principal,
+} from "@/lib/links/link-control";
 import { type LinkActor, linkState } from "@/lib/links/link-state";
 import { redirectStatement } from "@/lib/links/resolve-link";
 import { resetUrlTables } from "../utils/reset-db";
@@ -305,6 +312,112 @@ describe("deleteLink tombstone", () => {
       .from(accessLog)
       .where(eq(accessLog.urlMappingId, row!.id));
     expect(orphans).toBe(0);
+    await expectInvariants();
+  });
+});
+
+describe("deleteLink commits the tombstone before removing logs (#176)", () => {
+  // A transaction-scoped advisory lock the log DELETE takes first, so the test decides how long the
+  // log removal lasts.
+  const HOLD = 176;
+
+  afterEach(async () => {
+    await db.execute(sql`DROP TRIGGER IF EXISTS before_access_log_delete ON access_log`);
+    await db.execute(sql`DROP FUNCTION IF EXISTS before_access_log_delete()`);
+  });
+
+  /** Runs `body` (plpgsql) before every DELETE statement on access_log. */
+  async function beforeLogDeletes(body: string) {
+    await db.execute(
+      sql.raw(`CREATE FUNCTION before_access_log_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body} RETURN NULL; END $$`),
+    );
+    await db.execute(sql`
+      CREATE TRIGGER before_access_log_delete BEFORE DELETE ON access_log
+      FOR EACH STATEMENT EXECUTE FUNCTION before_access_log_delete()
+    `);
+  }
+
+  it("redirects to that link and to others do not wait while its logs are removed", async () => {
+    await setup("active");
+    await beforeLogDeletes(`PERFORM pg_advisory_xact_lock(${HOLD});`);
+    const holder = new Client({ connectionString: process.env.DATABASE_URL });
+    await holder.connect();
+    try {
+      await holder.query("SELECT pg_advisory_lock($1)", [HOLD]);
+      let settled = false;
+      const deleting = deleteLink(CODE, { actor: "operator" });
+      const settle = () => {
+        settled = true;
+      };
+      void deleting.then(settle, settle);
+      // The log removal is now stuck behind the advisory lock.
+      await waitForLockWait(await backendPid(holder));
+
+      // More redirects to the link than the pool has connections, then one to another link. Had the
+      // delete still held the link's row lock, each would wait for it on a pool connection and none of
+      // these would finish before the lock is released below.
+      const max = db.$client.options.max ?? 10;
+      const hits = await Promise.all([
+        ...Array.from({ length: max }, () => db.execute(redirectStatement(CODE))),
+        db.execute(redirectStatement(BYSTANDER)),
+      ]);
+      expect(settled).toBe(false);
+      // The tombstone is already committed: the link no longer redirects, counts or logs.
+      expect(hits.slice(0, -1).map((hit) => hit.rows.length)).toEqual(Array.from({ length: max }, () => 0));
+      expect(hits.at(-1)!.rows).toHaveLength(1);
+      expect((await readRow(CODE))?.summary).toBe("deleted:operator");
+
+      await holder.query("SELECT pg_advisory_unlock($1)", [HOLD]);
+      expect(await deleting).toEqual(ok(true));
+    } finally {
+      await holder.end();
+    }
+
+    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
+    expect(await readRow(BYSTANDER)).toMatchObject({ summary: "active", accessCount: LOGS + 1, logs: LOGS + 1 });
+  });
+
+  it("a delete interrupted while removing logs leaves the link deleted, and running it again removes the rest", async () => {
+    await setup("active");
+    await beforeLogDeletes(`RAISE EXCEPTION 'log removal interrupted';`);
+    // P0001: raise_exception.
+    await expect(deleteLink(CODE, { actor: "operator" })).rejects.toMatchObject({ cause: { code: "P0001" } });
+    const interrupted = await readRow(CODE);
+    expect(interrupted).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: LOGS });
+    expect((await db.execute(redirectStatement(CODE))).rows).toHaveLength(0);
+
+    await db.execute(sql`DROP TRIGGER before_access_log_delete ON access_log`);
+    // The retry finishes the delete without re-stamping it.
+    expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
+    expect(await readRow(CODE)).toEqual({ ...interrupted!, logs: 0 });
+    expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(false));
+    await expectInvariants();
+  });
+
+  it("deleting a tombstone that still has logs removes them and keeps who deleted it", async () => {
+    await setup("deleted");
+    const before = await readRow(CODE);
+    expect(before).toMatchObject({ summary: "deleted:owner", logs: 0 });
+    await db.insert(accessLog).values(Array.from({ length: LOGS }, () => ({ urlMappingId: before!.id })));
+
+    expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
+    expect(await readRow(CODE)).toEqual(before);
+    await expectInvariants();
+  });
+
+  it("removes the logs in batches, each in its own transaction", async () => {
+    await setup("active");
+    const { id } = (await readRow(CODE))!;
+    // Two full batches and one more row.
+    await db.execute(sql`
+      INSERT INTO access_log (url_mapping_id) SELECT ${id}::bigint FROM generate_series(1, ${2 * LOG_DELETE_BATCH + 1 - LOGS})
+    `);
+    const transaction = vi.spyOn(db, "transaction");
+
+    expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
+
+    expect(transaction).toHaveBeenCalledTimes(3);
+    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
     await expectInvariants();
   });
 });
