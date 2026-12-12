@@ -248,17 +248,28 @@ These commands use the app's connection code, so for a TLS database also export 
 
 ### Rebuilding daily click counts
 
-The analytics graph reads `daily_access_counts` (clicks per link per day), never `access_log`. Each counted redirect adds 1 to its day in the same SQL statement that writes its log row, with the day cut at midnight in `APP_TIME_ZONE`, and deleting a link removes its daily counts with its logs. A migration cannot know the deployment's `APP_TIME_ZONE`, so the one that adds the table leaves it empty. Rebuild it from `access_log`:
+The analytics graph reads `daily_access_counts` (clicks per link per day), never `access_log`. Each counted redirect adds 1 to its day in the same SQL statement that writes its log row, with the day cut at midnight in `APP_TIME_ZONE`, and deleting a link removes its daily counts with its logs. A migration cannot know the deployment's `APP_TIME_ZONE`, so the one that adds the table (`0006_daily_access_counts`) leaves it empty, and the operator fills it from `access_log`:
 
 ```bash
-pnpm --filter web analytics:rebuild    # prints: rebuilt daily_access_counts in <zone>: <n> link-days, <n> clicks
+pnpm --filter web analytics:rebuild    # prints: rebuilt daily_access_counts in <zone>: <n> links, <n> link-days, <n> clicks in <t>s
 ```
 
-- **Run it once right after deploying the migration that adds the table**, and again **after changing `APP_TIME_ZONE`** (counts already in the table keep the old day boundaries until then). Until the first run, links show no daily clicks for accesses from before the deploy. Running it again at any time is harmless: it replaces the whole table with what `access_log` says.
-- **`APP_TIME_ZONE` must be set explicitly** to the deployment's value (in the shell, or `apps/web/.env`, like `DATABASE_URL`); the command refuses to run without it instead of falling back to the app's default. Point it at production the same way as the commands above.
-- **It is safe while the app serves traffic**, but counted redirects (`GET` clicks, not `HEAD`, prefetches or bots) wait while it runs: in one transaction it locks the table (`LOCK TABLE … IN EXCLUSIVE MODE`), deletes every row and inserts `access_log` grouped by link and day. A redirect that started first finishes before the lock is granted and is in the rebuilt counts; one that comes later waits and adds its click after the commit, so nothing is counted twice or lost. A redirect that waits longer than its 5-second statement timeout fails with `503`, so the lock should be held for less than that. How long it takes grows with the size of `access_log`; with a large log, run it when traffic is low. `link:disable` / `link:enable` of a link with logs and `link:delete` also wait for it, and fail after 5 seconds. The analytics page keeps showing the previous counts until it commits.
-- If the table cannot be locked within 1 second (for example while a `link:delete` with many logs runs), it gives up so that it does not hold redirects up, prints `error: daily_access_counts is in use, nothing changed; run it again (55P03)` and exits `1`; run it again. The statement itself may run for up to 5 minutes.
-- Exit codes: `0` rebuilt, `1` database error (nothing changed), `2` usage error or missing `DATABASE_URL` / `APP_TIME_ZONE`.
+**Deploying the table**, in this order:
+
+1. **`pnpm db:migrate`.** The redirect code of this release writes to the new table, so if it is deployed before the migration, every counted redirect fails with `503` and the analytics page errors. The old code ignores the table, so migrating first is safe. Adding the table's foreign key takes a `SHARE ROW EXCLUSIVE` lock on `url_mappings` for a moment (the table is empty, so there is nothing to check), but it first waits for every transaction that holds that table, and counted redirects queue behind it meanwhile; avoid running it during a `link:delete` of a link with many logs.
+2. **Deploy the app, and wait until the previous deployment no longer serves traffic.** Old instances keep logging clicks without adding them to the daily counts, and a rebuild that runs while they serve misses the clicks they log after it has passed their link.
+3. **`pnpm --filter web analytics:rebuild`**, with `APP_TIME_ZONE` set to the deployment's value. Until it finishes, links show daily clicks only for clicks since step 2.
+
+**Changing `APP_TIME_ZONE`** follows the same order: change the variable, redeploy, wait until no instance with the old value serves traffic, then run the rebuild with the new value. Until then the table mixes days cut in both zones, and clicks near midnight can sit on the neighbouring day.
+
+- **`APP_TIME_ZONE` must be set explicitly** to the deployment's value (in the shell, or `apps/web/.env`, like `DATABASE_URL`); the command refuses to run without it instead of falling back to the app's default. Point it at production the same way as the commands above. `--help` works without either variable.
+- **How it runs alongside traffic.** It takes no table lock. It goes link by link (only links that have logs or daily counts), in two short transactions per link, split at yesterday in `APP_TIME_ZONE`:
+  1. *Days before yesterday*: locks the link's row `FOR KEY SHARE`. Redirects, to that link and every other, go on; only `link:disable`, `link:enable` and `link:delete` of that link wait for it (disable and enable fail after their 5-second statement timeout, delete after its 5-second lock timeout; run them again). For a link with a long history this is the long part (each statement may run up to 5 minutes).
+  2. *Yesterday and later*: locks the link's row `FOR NO KEY UPDATE`, so counted redirects to that link (`GET` clicks) wait until it commits. It reads about two days of that one link's log; each statement gives up after 1.5 seconds, and the link is then skipped. Redirects to other links do not wait, and neither do `HEAD`, prefetches, bots, previews or the analytics page, which never lock the row.
+
+  A redirect that commits before step 2 locks the row is in the rebuilt counts, and one after it adds its own click to them, so nothing is counted twice or lost. This relies on every redirect running meanwhile cutting days in the same zone (hence step 2 of the deploy order). The analytics page shows a link's old counts until its steps commit, and between the two may show its older days rebuilt and its recent days not yet.
+- **When a link is in use.** A step that cannot lock the link's row within 1 second (during a `link:delete` of it, say) or hits a deadlock is tried 3 times. After that, or if a step exceeds its statement timeout, the link is skipped: it keeps its old counts (or has only its older days rebuilt), and the other links go on. The command names the skipped links on stderr and exits `1`; run it again. Any other database failure stops it (exit `1`; links already done keep their new counts); run it again. Running it again only rewrites the same counts, with the same short waits as above. Do not run two at once: across midnight they can collide on a link, which then fails or is retried, and a rerun fixes it.
+- Exit codes: `0` every link rebuilt, `1` some links skipped or a database error (run it again), `2` usage error or missing `DATABASE_URL` / `APP_TIME_ZONE`.
 
 ---
 
@@ -268,6 +279,7 @@ Create the Vercel project with **Root Directory** set to `apps/web`; Vercel inst
 
 - **Node.js version:** `apps/web/package.json` pins `"engines": { "node": "26.x" }`, the same major as `.nvmrc` and CI. Vercel's `engines.node` overrides the project's **Node.js Version** setting (Settings → Build and Deployment), but set that to **26.x** too so the two never disagree. Keep a single `N.x` major: an open range such as `>=26` lets Vercel move to a newer major on its own. To change the major, update `.nvmrc`, `apps/web` `engines` and `@types/node` together, and keep the root `engines` range admitting it; `apps/web/tests/node-version.test.ts` fails if they disagree.
 - **Environment variables:** see [Environment Variables](#environment-variables); set the production ones for Preview as well as Production.
+- **Migrations:** run `pnpm db:migrate` against the database before the deployment that needs them goes live. The release that adds daily click counts also needs a rebuild after it; see [Rebuilding daily click counts](#rebuilding-daily-click-counts) for the order.
 
 ---
 
@@ -286,7 +298,7 @@ Set in `apps/web/.env`, or in the shell (`turbo.json` passes these through to th
 | `ISSUE_RATE_LIMIT_MAX` | dev-only value | In production | Links one client may issue per window (positive integer) |
 | `ISSUE_RATE_LIMIT_WINDOW_SECONDS` | dev-only value | In production | Rate-limit window length in seconds (positive integer) |
 | `ALLOW_LOCAL_PRODUCTION` | — | No | `1` lets a production build run on your machine with local `BASE_URL` / `DATABASE_URL` (see below). An error on Vercel; never set it in a deploy environment |
-| `APP_TIME_ZONE` | `Asia/Tokyo` | No | IANA time zone name (e.g. `Asia/Tokyo`, `UTC`) for daily click counts and dates; offsets like `+09:00` are rejected. After changing it, run [`analytics:rebuild`](#rebuilding-daily-click-counts) |
+| `APP_TIME_ZONE` | `Asia/Tokyo` | No | IANA time zone name (e.g. `Asia/Tokyo`, `UTC`) for daily click counts and dates; offsets like `+09:00` are rejected. To change it, redeploy, wait for the old instances to stop, then run [`analytics:rebuild`](#rebuilding-daily-click-counts) |
 | `TEST_DATABASE_URL` | — | For `pnpm test` | Database used by the tests (not read by the app). The tests truncate its tables, so they refuse to run unless the database name ends in `_test` or `_test_<suffix>` (e.g. `oddlink_test`, `oddlink_test_97`) |
 | `TEST_CLOCK_START` | — | No | Tests only: an ISO 8601 instant (e.g. `2028-02-29T14:59:59.99Z`) at which every test starts, on both the JS clock and the database `now()`, to check that tests pass just before a minute, day or leap-day boundary |
 | `DB_NAME` / `DB_USERNAME` / `DB_PASSWORD` | `oddlink` / `postgres` / `postgres` | No | Used by `apps/web/docker-compose.yml` |
