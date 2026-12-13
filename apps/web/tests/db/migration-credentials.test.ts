@@ -2,7 +2,7 @@ import type { Server } from "node:net";
 import { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parseCaCert } from "@/lib/db/ca-cert";
-import { MigrationCredentialsError, migrationCredentials } from "@/lib/db/migration-credentials";
+import { drizzleKitCredentials, MigrationCredentialsError, migrationCredentials } from "@/lib/db/migration-credentials";
 import { clientConfig } from "@/scripts/migrate-deploy/main";
 import { startFakePostgres } from "./fake-postgres";
 import { createTlsFixtures, type TlsFixtures } from "./tls-fixtures";
@@ -102,6 +102,50 @@ describe("migrationCredentials", () => {
     });
   });
 
+  it("reads an unencoded @ in the password the way node-postgres does (the last @ ends the user info)", () => {
+    expect(
+      migrationCredentials({ DATABASE_URL: "postgres://app:p@ss@db.example.com/oddlink", DATABASE_CA_CERT: fixtures.caPem }),
+    ).toEqual({
+      host: "db.example.com",
+      port: 5432,
+      user: "app",
+      password: "p@ss",
+      database: "oddlink",
+      ssl: { ca: fixtures.caPem, rejectUnauthorized: true },
+    });
+    // Without a CA the host check sees the same host, and refuses it as remote.
+    expect(messageOf(() => migrationCredentials({ DATABASE_URL: "postgres://app:p@ss@db.example.com/oddlink" }))).toContain(
+      "DATABASE_CA_CERT: is required",
+    );
+    expect(migrationCredentials({ DATABASE_URL: "postgres://app:p@ss@localhost/oddlink" })).toEqual({
+      url: "postgres://app:p@ss@localhost/oddlink",
+    });
+  });
+
+  it("percent-decodes the host, as the local-host check and node-postgres do", () => {
+    const credentials = migrationCredentials({
+      DATABASE_URL: "postgres://app:pw@db%2Eexample%2Ecom:6543/oddlink",
+      DATABASE_CA_CERT: fixtures.caPem,
+    });
+    expect(credentials).toMatchObject({ host: "db.example.com", port: 6543 });
+    // An encoded local name is local to every reader, so it passes without a CA ...
+    const local = "postgres://app:pw@local%68ost/oddlink";
+    expect(migrationCredentials({ DATABASE_URL: local })).toEqual({ url: local });
+    // ... and an encoded remote name is remote to every reader.
+    expect(messageOf(() => migrationCredentials({ DATABASE_URL: "postgres://app:pw@db%2Eexample%2Ecom/oddlink" }))).toContain(
+      "DATABASE_CA_CERT: is required",
+    );
+  });
+
+  it("refuses a host that is bad percent-encoding or a Unix socket when a CA is set", () => {
+    expect(
+      messageOf(() => migrationCredentials({ DATABASE_URL: "postgres://u:p@db%E0%A4%A/x", DATABASE_CA_CERT: fixtures.caPem })),
+    ).toContain("DATABASE_URL: the host is not valid percent-encoding");
+    expect(
+      messageOf(() => migrationCredentials({ DATABASE_URL: "postgres://u:p@%2Ftmp/x", DATABASE_CA_CERT: fixtures.caPem })),
+    ).toContain("DATABASE_URL: must name a TCP host, not a Unix socket");
+  });
+
   it("refuses a bad CA, naming the problem only", () => {
     expect(messageOf(() => migrationCredentials({ DATABASE_URL: REMOTE, DATABASE_CA_CERT: "not a cert" }))).toContain(
       "- DATABASE_CA_CERT: must be a PEM certificate",
@@ -123,6 +167,34 @@ describe("migrationCredentials", () => {
     expect(
       messageOf(() => migrationCredentials({ DATABASE_URL: "postgres://u:p@db.example.com/%E0%A4%A", DATABASE_CA_CERT: fixtures.caPem })),
     ).toContain("DATABASE_URL: the database name is not valid percent-encoding");
+  });
+});
+
+describe("drizzleKitCredentials", () => {
+  const remoteWithoutCa = { DATABASE_URL: REMOTE };
+
+  it("skips the checks for commands that never connect", () => {
+    for (const command of ["generate", "check", "up", "drop", "export"]) {
+      expect(drizzleKitCredentials(["node", "drizzle-kit", command], remoteWithoutCa)).toEqual({ url: "" });
+    }
+  });
+
+  it("checks every other command, including an unknown one or none", () => {
+    for (const argv of [
+      ["node", "drizzle-kit", "migrate"],
+      ["node", "drizzle-kit", "push"],
+      ["node", "drizzle-kit", "pull"],
+      ["node", "drizzle-kit", "introspect"],
+      ["node", "drizzle-kit", "studio"],
+      ["node", "drizzle-kit", "--config", "drizzle.config.ts", "generate"],
+      ["node", "drizzle-kit"],
+      [],
+    ]) {
+      expect(messageOf(() => drizzleKitCredentials(argv, remoteWithoutCa))).toContain("DATABASE_CA_CERT: is required");
+    }
+    expect(drizzleKitCredentials(["node", "drizzle-kit", "migrate"], { DATABASE_URL: "postgres://u@localhost/x" })).toEqual({
+      url: "postgres://u@localhost/x",
+    });
   });
 });
 

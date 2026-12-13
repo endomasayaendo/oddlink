@@ -46,8 +46,8 @@ function decoded(value: string, what: string): string {
 /**
  * The `dbCredentials` for drizzle.config.ts.
  *
- * - DATABASE_URL unset: returned as is (`drizzle-kit generate` needs no database, and CI runs it
- *   without one); `drizzle-kit migrate` then reports the missing URL itself.
+ * - DATABASE_URL unset: returned as is; `drizzle-kit migrate` then reports the missing URL itself.
+ *   (Commands that need no database never get here: see `drizzleKitCredentials`.)
  * - DATABASE_CA_CERT unset: the URL as is, which must point to this machine (the local Docker
  *   Postgres takes plain TCP). node-postgres then reads PGSSLMODE as before.
  * - DATABASE_CA_CERT set: host, port, user, password and database from the URL, and
@@ -95,8 +95,14 @@ export function migrationCredentials(source: EnvSource): MigrationCredentials {
       `DATABASE_URL: must not have query parameters when DATABASE_CA_CERT is set (found: ${params.join(", ")}); drizzle-kit cannot pass them on. Put session settings in PGOPTIONS instead`,
     );
   }
-  const host = url.hostname.replace(/^\[(.+)\]$/, "$1");
+  // Decoded like databaseHost() and node-postgres (pg-connection-string) do, so `db%2Eexample.com`
+  // is the same host to all three.
+  const host = decoded(url.hostname.replace(/^\[(.+)\]$/, "$1"), "the host");
   if (!host) throw new MigrationCredentialsError("DATABASE_URL: must name a host");
+  // An encoded "/" would make node-postgres use a Unix socket, which takes no TLS.
+  if (host.startsWith("/")) {
+    throw new MigrationCredentialsError("DATABASE_URL: must name a TCP host, not a Unix socket, when DATABASE_CA_CERT is set");
+  }
   const database = decoded(url.pathname.replace(/^\//, ""), "the database name");
   if (!database) throw new MigrationCredentialsError("DATABASE_URL: must name a database");
   const user = url.username ? decoded(url.username, "the user name") : undefined;
@@ -110,4 +116,22 @@ export function migrationCredentials(source: EnvSource): MigrationCredentials {
     database,
     ssl: { ca: ca.pem, rejectUnauthorized: true },
   };
+}
+
+/**
+ * drizzle-kit commands that never connect to a database: they only read `schema.ts` and the
+ * migrations folder. For these, drizzle.config.ts skips the checks above, so that `drizzle-kit
+ * generate` works whatever DATABASE_URL a developer's .env holds (a remote URL without its CA, say).
+ */
+const COMMANDS_WITHOUT_DATABASE = new Set(["generate", "check", "up", "drop", "export"]);
+
+/**
+ * The `dbCredentials` for drizzle.config.ts, given drizzle-kit's `process.argv` (node, the drizzle-kit
+ * binary, then the command). Any other command, or a command not in the first position, gets
+ * `migrationCredentials`, so an unknown case is still checked.
+ */
+export function drizzleKitCredentials(argv: readonly string[], source: EnvSource): MigrationCredentials {
+  const command = argv[2];
+  if (command !== undefined && COMMANDS_WITHOUT_DATABASE.has(command)) return { url: "" };
+  return migrationCredentials(source);
 }
