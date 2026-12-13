@@ -1,6 +1,6 @@
 # 0006. A dedicated database role for the app, with its grants and RLS policies in migrations
 
-- Status: Accepted (2026-12-13, by the owner)
+- Status: Accepted (2026-12-13). Asked whether the app's database role should be narrowed, the owner chose this option and asked for the role and its RLS policies to be implemented in the repository.
 - Date: 2026-12-13
 - Related: ADR 0001 (Vercel + Supabase Tokyo), ADR 0002 (link rows are never deleted), ADR 0003 (optional accounts; its tables need the same treatment), #105 (RLS on every table), #28 (statement timeout). Numbered 0006 because 0005 is taken by an open pull request (#193).
 
@@ -55,18 +55,19 @@ C2 is one role fewer, but the role that the migrations manage and the policies n
 
 **C with C1 and explicit grants**, in migration `0008_app_role`:
 
-- `oddlink_app`: NOLOGIN, NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS. Created in a `DO` block only if missing; an existing one with `SUPERUSER` or `BYPASSRLS` makes the migration fail.
+- `oddlink_app`: NOLOGIN, NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS, and a member of no role. Created in a `DO` block only if missing. An existing one makes the migration fail, rather than be changed by it, if it has `SUPERUSER`, `BYPASSRLS`, `CREATEROLE`, `CREATEDB`, `REPLICATION` or `LOGIN`, or is a member of any role: a member of the tables' owner, for example, can alter them and turn their RLS off, whatever the grants say.
 - Grants: `USAGE` on schema `public`; `url_mappings` SELECT, INSERT, UPDATE (no DELETE: link rows are never deleted, ADR 0002); `access_log` SELECT, INSERT, DELETE (no UPDATE: logs are never changed); `daily_access_counts` SELECT, INSERT, UPDATE, DELETE; `rate_limits` SELECT, INSERT, UPDATE; the word tables SELECT; `USAGE` on `url_mappings_id_seq` and `access_log_id_seq`. Row locks (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`) need UPDATE, which the tables locked that way have; foreign key checks run as the owner.
-- Policies: `FOR ALL TO oddlink_app USING (true) WITH CHECK (true)` on the four data tables, `FOR SELECT TO oddlink_app USING (true)` on the word tables. RLS stays enabled and not forced.
-- Migrations and operator commands keep using the owner. The operator commands also work as the app's role, because owner control (ADR 0003) will run the same code from the app.
+- Policies: `FOR ALL TO oddlink_app USING (true) WITH CHECK (true)` on the four data tables, `FOR SELECT TO oddlink_app USING (true)` on the word tables. RLS stays enabled and not forced. The migration first locks all eight tables in one statement and a fixed order, under a 3-second `lock_timeout` for each.
+- Migrations and operator commands keep using the owner, including any migration run by CI on deploy (pull request #193, ADR 0005): its database URL must be the owner's, not the app's login. The operator commands also work as the app's role, because owner control (ADR 0003) will run the same code from the app.
+- Preview deployments never use the production database: they get a separate, non-production database with its own login, created the same way.
 
-`tests/db/row-level-security.test.ts` lists every table's expected privileges and policy and fails for an unlisted table, a difference, or any other grant to `oddlink_app`; `tests/db/app-role.test.ts` runs issuing (with the rate limit), counted and uncounted redirects, the preview, analytics, disable, enable, delete and the daily-count rebuild as a member of `oddlink_app`.
+`tests/db/row-level-security.test.ts` lists every table's expected privileges and policy and fails for an unlisted table, a difference, a sequence a table's inserts need and lack, or any other privilege `oddlink_app` has (effective privileges, so grants to `PUBLIC` count), and runs the migration's check of an existing role against throwaway roles; `tests/db/app-role.test.ts` runs issuing (with the rate limit), counted and uncounted redirects, the preview, analytics, disable, enable, delete and the daily-count rebuild as a member of `oddlink_app`.
 
 Runner-up: C2, if one role turns out simpler to run on Supabase (for example if Supavisor does not accept the member login).
 
 ## Consequences
 
-- Before the first production deployment: migrate as the owner, create the login role and its `statement_timeout`, set `DATABASE_URL` to the login (README, "Database connection" and "Deploying to Vercel").
+- Before the first production deployment: migrate as the owner, create the login role and its `statement_timeout`, run the README's check of what the login can do, set Production's `DATABASE_URL` to the login (README, "Database connection" and "Deploying to Vercel"). The role-level `statement_timeout` limits runaway queries only: a session can change it, so it is not a security control.
 - Every new table needs `.enableRLS()` and its policy in `schema.ts`, its `GRANT`s added by hand to the generated migration, and its entry in the RLS test. This includes Better Auth's tables (ADR 0003) and any retention job's needs (#35): a purge of `rate_limits` or `access_log` by the app needs its privilege granted in a migration.
 - Supabase's advisor lint `rls_enabled_no_policy` is no longer expected.
 - Local development and the tests still connect as the superuser `postgres`; only `app-role.test.ts` runs as the app's role.
@@ -74,5 +75,6 @@ Runner-up: C2, if one role turns out simpler to run on Supabase (for example if 
 ## Open questions / risks
 
 - Unverified on Supabase: that `postgres` can run the migration (`CREATEROLE`, and `ADMIN OPTION` on the role it creates, on Postgres 16 and later), that Supavisor accepts the login as `oddlink_app_login.<project-ref>`, and that the advisor stops reporting `rls_enabled_no_policy`. Checked only on a local Postgres 16 with a non-superuser `CREATEROLE` owner.
-- `CREATE POLICY` takes an `ACCESS EXCLUSIVE` lock on each table; the migration sets `lock_timeout = '3s'` and can be rerun if it gives up.
+- `CREATE POLICY` takes an `ACCESS EXCLUSIVE` lock on each table. The migration takes all eight up front with one `LOCK TABLE`; `lock_timeout = '3s'` limits each table's wait, so in the worst case the waits add up to 24 seconds while the tables already locked stay locked. It rolls back whole when one wait runs out and can be rerun. A statement-level timeout would bound the total but fails with a statement-timeout code that a runner retrying lock timeouts would not retry.
+- Unverified on Supabase: what `PUBLIC` is granted there (Postgres 15 and later no longer give it `CREATE` on `public`, and the migration does not revoke anything from `PUBLIC`). The README's check after creating the login shows what the login can do.
 - A cluster where `oddlink_app` was created by another role: only a role with `ADMIN OPTION` on it (or a superuser) can add the login as a member.
