@@ -627,12 +627,14 @@ describe("rebuildDailyAccessCounts", () => {
 });
 
 describe("daily_access_counts table", () => {
-  it("has row level security on and no policies", async () => {
-    const { rows } = await db.execute<{ rls: boolean; policies: number }>(sql`
-      SELECT c.relrowsecurity AS rls, (SELECT count(*)::int FROM pg_policies p WHERE p.tablename = c.relname) AS policies
+  it("has row level security on and only the app role's policy", async () => {
+    const { rows } = await db.execute<{ rls: boolean; policies: string[] }>(sql`
+      SELECT c.relrowsecurity AS rls,
+        ARRAY(SELECT p.policyname || ' ' || p.cmd || ' ' || array_to_string(p.roles, ',') FROM pg_policies p
+              WHERE p.schemaname = 'public' AND p.tablename = c.relname) AS policies
       FROM pg_class c WHERE c.oid = 'public.daily_access_counts'::regclass
     `);
-    expect(rows).toEqual([{ rls: true, policies: 0 }]);
+    expect(rows).toEqual([{ rls: true, policies: ["oddlink_app_read_write ALL oddlink_app"] }]);
   });
 
   it("refuses to DELETE a link that still has daily counts", async () => {
