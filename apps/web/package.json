@@ -14,6 +14,7 @@
     "db:down": "docker compose down",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
+    "db:migrate:deploy": "tsx scripts/migrate-deploy.ts",
     "db:studio": "drizzle-kit studio",
     "link:disable": "tsx scripts/link-control.ts disable",
     "link:enable": "tsx scripts/link-control.ts enable",
