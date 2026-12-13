@@ -1,5 +1,21 @@
 import { sql } from "drizzle-orm";
-import { bigint, bigserial, boolean, check, date, index, integer, pgEnum, pgTable, primaryKey, text, timestamp, varchar } from "drizzle-orm/pg-core";
+import {
+  bigint,
+  bigserial,
+  boolean,
+  check,
+  date,
+  index,
+  integer,
+  pgEnum,
+  pgPolicy,
+  pgRole,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  varchar,
+} from "drizzle-orm/pg-core";
 
 /** Column length of url_mappings.short_code; issuing regenerates phrases longer than this. */
 export const SHORT_CODE_MAX_LENGTH = 255;
@@ -10,10 +26,27 @@ export const SHORT_CODE_MAX_LENGTH = 255;
  */
 export const WORD_MAX_LENGTH = Math.floor((SHORT_CODE_MAX_LENGTH - "with".length - 5) / 5);
 
-// Row Level Security: every table calls .enableRLS() and has no policies, so roles that do not
-// bypass RLS (Supabase's anon / authenticated through the Data API) can read and write nothing.
-// The app connects as the table owner, which bypasses RLS (never FORCE it). A new table must call
-// .enableRLS() too; tests/db/row-level-security.test.ts fails otherwise.
+// Row Level Security: every table calls .enableRLS() and has policies only for `oddlink_app`, the
+// role the app connects through (a login role that is a member of it; see the README). Any other
+// role that does not bypass RLS (Supabase's anon / authenticated through the Data API) can read and
+// write nothing. Migrations and operator commands run as the table owner, which bypasses RLS (never
+// FORCE it). A new table must call .enableRLS(), declare its oddlink_app policy here (appReadWrite()
+// or appReadOnly()) and GRANT oddlink_app its privileges in its migration, which drizzle-kit cannot
+// generate; tests/db/row-level-security.test.ts lists every table's expected privileges and policies
+// and fails until all three are in place.
+
+/**
+ * The app's database role, created NOLOGIN NOBYPASSRLS by migration 0008_app_role (by hand-written SQL,
+ * because roles are shared by every database of a cluster and drizzle-kit's CREATE ROLE would fail
+ * on the second one). `.existing()` keeps drizzle-kit from creating or dropping it.
+ */
+export const appRole = pgRole("oddlink_app").existing();
+
+/** oddlink_app may read and write every row; what it may do at all is set by its GRANTs. */
+const appReadWrite = () => pgPolicy("oddlink_app_read_write", { for: "all", to: appRole, using: sql`true`, withCheck: sql`true` });
+
+/** oddlink_app may read every row (it is granted SELECT only). */
+const appReadOnly = () => pgPolicy("oddlink_app_read", { for: "select", to: appRole, using: sql`true` });
 
 /** Who disabled or deleted a link. */
 export const linkActor = pgEnum("link_actor", ["owner", "operator", "automated"]);
@@ -44,6 +77,7 @@ export const urlMappings = pgTable(
     check("deleted_by_not_automated", sql`${t.deletedBy} <> 'automated'`),
     check("url_unless_deleted", sql`${t.deletedAt} IS NOT NULL OR ${t.originalUrl} IS NOT NULL`),
     check("tombstone_is_empty", sql`${t.deletedAt} IS NULL OR ${t.originalUrl} IS NULL`),
+    appReadWrite(),
   ],
 ).enableRLS();
 
@@ -58,7 +92,7 @@ export const accessLog = pgTable(
     accessedAt: timestamp("accessed_at", { withTimezone: true }).notNull().defaultNow(),
   },
   // Leading url_mapping_id serves per-link lookups (deletes, FK checks); accessed_at orders a link's rows by time.
-  (t) => [index("idx_access_log_url_mapping_id_accessed_at").on(t.urlMappingId, t.accessedAt)],
+  (t) => [index("idx_access_log_url_mapping_id_accessed_at").on(t.urlMappingId, t.accessedAt), appReadWrite()],
 ).enableRLS();
 
 /**
@@ -84,6 +118,7 @@ export const dailyAccessCounts = pgTable(
     primaryKey({ columns: [t.urlMappingId, t.day] }),
     // A day without clicks has no row; nothing ever writes 0 or a negative count.
     check("daily_access_counts_count_positive", sql`${t.count} > 0`),
+    appReadWrite(),
   ],
 ).enableRLS();
 
@@ -97,7 +132,7 @@ const wordTable = (name: string) =>
       createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
       updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     },
-    (t) => [check(`${name}_word_length_check`, sql`char_length(${t.word}) <= ${sql.raw(String(WORD_MAX_LENGTH))}`)],
+    (t) => [check(`${name}_word_length_check`, sql`char_length(${t.word}) <= ${sql.raw(String(WORD_MAX_LENGTH))}`), appReadOnly()],
   ).enableRLS();
 
 export const adjectives = wordTable("adjectives");
@@ -118,5 +153,5 @@ export const rateLimits = pgTable(
     count: integer().notNull(),
   },
   // window_start is indexed so stale rows can be purged by age.
-  (t) => [primaryKey({ columns: [t.scope, t.key] }), index("idx_rate_limits_window_start").on(t.windowStart)],
+  (t) => [primaryKey({ columns: [t.scope, t.key] }), index("idx_rate_limits_window_start").on(t.windowStart), appReadWrite()],
 ).enableRLS();
