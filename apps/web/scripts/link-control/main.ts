@@ -61,6 +61,11 @@ export async function main(argv: readonly string[], io: CliIo): Promise<ExitCode
     // Only the error code: pg messages and error objects can carry host and connection details.
     const code = errorCode(err);
     io.stderr(`error: the database operation failed${code ? ` (${code})` : ""}`);
+    // A delete commits its tombstone before removing the logs (deleteLink), so a failure may come
+    // after the link is already gone; a rerun is safe and finishes the job.
+    if (command === "delete") {
+      io.stderr(`the link may already be deleted; running the same delete again removes its remaining access logs: ${shortCode}`);
+    }
     return EXIT.failed;
   }
 

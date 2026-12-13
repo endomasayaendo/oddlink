@@ -108,6 +108,7 @@ Each reader uses one of them:
 - `shortCodeExists` becomes `getLinkState(shortCode)`. The analytics middleware sends the "gone" response for `deleted`.
 - `getAnalytics` and `getLinkPreview` select `linkState` and `disabled_by` instead of computing `expired` themselves (PR #56 already leaves a comment for this).
 - State changes (`disableLink`, `enableLink`, `deleteLink`) live in one module, `lib/links/link-control.ts`. The rules (M5, tombstoning, clearing logs, and in Phase 2 "only the owner of this row") are enforced in the `WHERE` clause of a single statement, not checked first and written afterwards.
+  - Note (2026-12-12, #176): clearing logs no longer happens in the tombstone statement. `deleteLink` commits the tombstone on its own, so the link's row lock is never held while logs are removed, and then removes the link's logs in batches, one transaction each. A delete that fails part-way leaves the link deleted, and running it again removes the remaining logs. Tombstoning and the other rules are still enforced in the `WHERE` clause of one statement.
 
 A table-driven test runs every reader against one row in each state, so a new reader that ignores a state fails CI.
 
