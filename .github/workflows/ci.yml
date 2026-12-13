@@ -70,29 +70,36 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/oddlink_test
 
-  # Production deploy: migrate the production database, then ask Vercel to deploy. Vercel's own Git
-  # deploys are off for main (apps/web/vercel.json), so new code never serves before its schema
-  # exists. Runs only for a push to main that passed `check`, and only once the repository variable
-  # AUTO_DEPLOY is "true" (see the README's "Migrations on deploy"); until then it is skipped.
+  # Production deploy: migrate the production database, then have Vercel deploy this exact commit.
+  # Vercel's own Git deploys are off for main (apps/web/vercel.json), so new code never serves before
+  # its schema exists. Runs only for a push to main that passed `check`, and only once the repository
+  # variable AUTO_DEPLOY is "true" (see the README's "Migrations on deploy"); until then it is skipped.
   deploy:
     name: deploy
     needs: check
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AUTO_DEPLOY == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    # Holds DATABASE_URL, DATABASE_CA_CERT and VERCEL_DEPLOY_HOOK_URL. Restrict it to the main branch
-    # in the repository settings, so a workflow changed on another branch cannot read them.
+    # Above the migrate (25) and deploy (20) step limits together, so a step limit always fires first.
+    timeout-minutes: 60
+    # Holds DATABASE_URL, DATABASE_CA_CERT, VERCEL_TOKEN and VERCEL_PROJECT_ID. Restrict it to the
+    # main branch in the repository settings, so a workflow changed on another branch cannot read them.
     environment: production
-    # One production migration at a time, never cancelled halfway. A newer run waits; GitHub drops
-    # an older run still waiting in favour of the newest, which applies every pending migration.
+    # One production deploy at a time, never cancelled halfway. A newer run waits; GitHub drops an
+    # older run still waiting in favour of the newest, which applies every pending migration.
     concurrency:
       group: production-deploy
       cancel-in-progress: false
     permissions:
       contents: read
+    # bash with -e and -o pipefail (GitHub's default `bash -e` would let a failing command before a
+    # pipe pass).
+    defaults:
+      run:
+        shell: bash
     steps:
-      # Deploy hooks deploy the branch's latest commit, not this one. If main has moved on, the run
-      # for the newer commit migrates and deploys instead, and this one stops here.
+      # Deploys go out in push order: a run whose commit is no longer the tip of main stops here, and
+      # the run for the newer commit (queued behind this job) migrates and deploys it, which includes
+      # this commit. If that newer commit fails `check`, neither is deployed until a fix is pushed.
       - name: Check that this commit is still the tip of main
         id: tip
         env:
@@ -121,8 +128,10 @@ jobs:
       # Before the new code is live, so every migration must work with the code already deployed
       # (README: "Migrations on deploy"). All pending migrations run in one transaction; a lock wait
       # longer than --lock-timeout ends the attempt with nothing applied, and the command retries.
+      # --codes-only: this log is public, so a failure prints its SQLSTATE, not the server's message.
       - name: Migrate the production database
         if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 25
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
@@ -131,23 +140,34 @@ jobs:
             echo "::error::DATABASE_URL is not set in the production environment."
             exit 1
           fi
-          pnpm --filter web db:migrate:deploy --lock-timeout 3s
-      - name: Deploy to Vercel production
+          pnpm --filter web db:migrate:deploy --lock-timeout 3s --statement-timeout 15min --codes-only
+      # Checked again: if main moved while migrating, deploying this older commit now could put it
+      # live after the newer one; the newer run deploys instead (it waits for this job to finish).
+      - name: Check again that this commit is still the tip of main
+        id: tip_again
         if: steps.tip.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
         run: |
-          if [ -z "$VERCEL_DEPLOY_HOOK_URL" ]; then
-            echo "::error::VERCEL_DEPLOY_HOOK_URL is not set in the production environment."
-            exit 1
-          fi
-          # Checked again: a commit pushed while migrating would otherwise be deployed before its
-          # own run has migrated.
           tip="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
-          if [ "$tip" != "$GITHUB_SHA" ]; then
-            echo "::notice::main moved to $tip while migrating; the run for that commit deploys it. Skipping."
-            exit 0
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::main moved to $tip while migrating; the run for that commit deploys it. Skipping the deploy."
           fi
-          # The URL is the credential: never echo it. Print only Vercel's job state.
-          curl -fsS -X POST "$VERCEL_DEPLOY_HOOK_URL" | jq -r '"Vercel deploy job: \(.job.state // "unknown")"'
+      # Vercel REST API, not a Deploy Hook: the request names this commit (gitSource.sha), and the
+      # step waits until the build is READY, failing on ERROR, CANCELED or BLOCKED and cancelling a
+      # build that is not ready in time. It prints only the deployment's id, state and URL.
+      - name: Deploy this commit to Vercel production
+        if: steps.tip_again.outputs.current == 'true'
+        timeout-minutes: 20
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID || vars.VERCEL_PROJECT_ID }}
+          VERCEL_TEAM_ID: ${{ vars.VERCEL_TEAM_ID }}
+          VERCEL_PROJECT_NAME: ${{ vars.VERCEL_PROJECT_NAME || github.event.repository.name }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          node scripts/vercel-deploy.mjs --project-name "$VERCEL_PROJECT_NAME" --repo-id "$REPOSITORY_ID" \
+            --sha "$GITHUB_SHA" --ref main --timeout-seconds 900 --poll-seconds 10
