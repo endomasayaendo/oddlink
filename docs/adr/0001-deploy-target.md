@@ -9,7 +9,7 @@
 OddLink is a free URL shortener run on a hobby budget (free to a few dollars a month). As a product it needs the following.
 
 - **Fast redirects.** Users are mainly in Japan. People who click a short URL do not expect to wait, so we want the single round trip of `GET /{shortCode}` (`proxy.ts` → `lib/middleware/link.ts`, which runs UPDATE+INSERT in one statement) to complete close to Japan. The distance between the app and the DB is added to every request.
-- **A write on every request.** The click count and the access log are written in the same SQL statement, so a cache cannot keep requests away from the DB. Read-only CDN caching does not help.
+- **A write on every request.** The click count and the access log are written in the same SQL statement, so a cache cannot keep requests away from the DB. Read-only CDN caching does not help. (Update 2026-12-12, #114: the same statement also adds 1 to the link's row in `daily_access_counts`, so the analytics page no longer reads `access_log`; still one statement and one round trip.)
 - **Resilience against abuse.** Public short URLs are easily used for mass creation and spam. If the platform can do rate limiting or blocking, less has to be built into the app (#33).
 - **Scheduled jobs.** Deleting expired links and logs (#35) needs a scheduler. Once a day should be enough.
 - **Future features.** Optional login (OAuth) may be added. We do not decide that here, but we do not want to rule it out.

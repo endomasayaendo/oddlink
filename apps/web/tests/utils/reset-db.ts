@@ -12,6 +12,6 @@ export async function assertConnectedToTestDatabase() {
 export function resetUrlTables() {
   beforeAll(assertConnectedToTestDatabase);
   beforeEach(async () => {
-    await db.execute(sql`TRUNCATE url_mappings, access_log, rate_limits RESTART IDENTITY CASCADE`);
+    await db.execute(sql`TRUNCATE url_mappings, access_log, daily_access_counts, rate_limits RESTART IDENTITY CASCADE`);
   });
 }

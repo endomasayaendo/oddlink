@@ -127,7 +127,7 @@ describe("link-control CLI main", () => {
       // P0001: raise_exception.
       expect(t.err).toEqual([
         "error: the database operation failed (P0001)",
-        `the link may already be deleted; running the same delete again removes its remaining access logs: ${CODE}`,
+        `the link may already be deleted; running the same delete again removes its remaining access logs and daily click counts: ${CODE}`,
       ]);
       expect(t.out).toEqual([]);
       expect(await stateOf()).toBe("deleted");

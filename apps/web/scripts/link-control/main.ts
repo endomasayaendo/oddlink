@@ -1,3 +1,4 @@
+import { errorCode } from "@/lib/db/error-code";
 import { type ControlResult, deleteLink, disableLink, enableLink } from "@/lib/links/link-control";
 import { type Command, describeResult, EXIT, type ExitCode, exitCodeFor, parseArgs, USAGE } from "./args";
 
@@ -61,10 +62,10 @@ export async function main(argv: readonly string[], io: CliIo): Promise<ExitCode
     // Only the error code: pg messages and error objects can carry host and connection details.
     const code = errorCode(err);
     io.stderr(`error: the database operation failed${code ? ` (${code})` : ""}`);
-    // A delete commits its tombstone before removing the logs (deleteLink), so a failure may come
-    // after the link is already gone; a rerun is safe and finishes the job.
+    // A delete commits its tombstone before removing the logs and daily counts (deleteLink), so a
+    // failure may come after the link is already gone; a rerun is safe and finishes the job.
     if (command === "delete") {
-      io.stderr(`the link may already be deleted; running the same delete again removes its remaining access logs: ${shortCode}`);
+      io.stderr(`the link may already be deleted; running the same delete again removes its remaining access logs and daily click counts: ${shortCode}`);
     }
     return EXIT.failed;
   }
@@ -72,19 +73,4 @@ export async function main(argv: readonly string[], io: CliIo): Promise<ExitCode
   const { stream, line } = describeResult(command, shortCode, result);
   io[stream](line);
   return exitCodeFor(result);
-}
-
-/**
- * The first string `code` (SQLSTATE or a Node error code such as `ECONNREFUSED`) on the error or its
- * `cause` chain. Drizzle wraps driver errors in an error without a code and keeps the original as
- * `cause`.
- */
-function errorCode(err: unknown): string | undefined {
-  let current = err;
-  for (let depth = 0; depth < 5 && typeof current === "object" && current !== null; depth++) {
-    const { code, cause } = current as { code?: unknown; cause?: unknown };
-    if (typeof code === "string") return code;
-    current = cause;
-  }
-  return undefined;
 }

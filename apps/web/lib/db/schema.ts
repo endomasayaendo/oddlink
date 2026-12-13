@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { bigint, bigserial, boolean, check, index, integer, pgEnum, pgTable, primaryKey, text, timestamp, varchar } from "drizzle-orm/pg-core";
+import { bigint, bigserial, boolean, check, date, index, integer, pgEnum, pgTable, primaryKey, text, timestamp, varchar } from "drizzle-orm/pg-core";
 
 /** Column length of url_mappings.short_code; issuing regenerates phrases longer than this. */
 export const SHORT_CODE_MAX_LENGTH = 255;
@@ -59,6 +59,32 @@ export const accessLog = pgTable(
   },
   // Leading url_mapping_id serves per-link lookups (deletes, FK checks); accessed_at orders a link's rows by time.
   (t) => [index("idx_access_log_url_mapping_id_accessed_at").on(t.urlMappingId, t.accessedAt)],
+).enableRLS();
+
+/**
+ * Clicks per link per day, so the analytics graph never scans access_log. `day` is the calendar day
+ * of access_log.accessed_at in APP_TIME_ZONE. The redirect statement (lib/links/resolve-link.ts)
+ * adds 1 in the same statement that writes the log row, and deleteLink removes a link's rows after
+ * its logs, so each row of a link that is not deleted equals the count of that link's access_log
+ * rows on that day. Rows written under another APP_TIME_ZONE, or missing for clicks from before
+ * this table existed, are fixed by the rebuild command (lib/analytics/daily-access-counts.ts).
+ */
+export const dailyAccessCounts = pgTable(
+  "daily_access_counts",
+  {
+    urlMappingId: bigint("url_mapping_id", { mode: "number" })
+      .notNull()
+      // RESTRICT, as on access_log: link rows are never deleted, so a DELETE must fail.
+      .references(() => urlMappings.id, { onDelete: "restrict" }),
+    day: date({ mode: "string" }).notNull(),
+    count: bigint({ mode: "number" }).notNull(),
+  },
+  (t) => [
+    // Leads with url_mapping_id, so it also serves per-link reads, deletes and FK checks.
+    primaryKey({ columns: [t.urlMappingId, t.day] }),
+    // A day without clicks has no row; nothing ever writes 0 or a negative count.
+    check("daily_access_counts_count_positive", sql`${t.count} > 0`),
+  ],
 ).enableRLS();
 
 const wordTable = (name: string) =>

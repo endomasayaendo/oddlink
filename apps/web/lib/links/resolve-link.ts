@@ -1,4 +1,5 @@
 import { type SQL, sql } from "drizzle-orm";
+import { accessDay } from "@/lib/analytics/daily-access-counts";
 import { db } from "@/lib/db";
 import { isActiveLink } from "@/lib/links/link-state";
 import { hasUserinfo } from "@/lib/links/url-safety";
@@ -7,8 +8,8 @@ export type ResolvedLink = { id: number; originalUrl: string };
 
 /**
  * Finds an active http(s) link (`isActiveLink`: not deleted, disabled or expired), counts the
- * access and writes its access log row in one statement, so the count and the log can never
- * diverge and concurrent hits never lose increments.
+ * access, writes its access log row and adds it to the link's daily count in one statement, so the
+ * count, the log and the daily counts can never diverge and concurrent hits never lose increments.
  *
  * The SQL scheme check matches what `new URL()` accepts as http(s) (case-insensitive,
  * `//` optional), so it agrees with `toRedirectUrl` for newly issued values. Rows from before
@@ -42,7 +43,23 @@ function redirectableLink(shortCode: string): SQL {
 
 /**
  * The single redirect statement behind `resolveShortCode`. Exported so tests can run the exact
- * statement inside their own open transaction (link-control's concurrency test).
+ * statement inside their own open transaction (link-control's and the rebuild's concurrency tests).
+ *
+ * The daily count's day is taken from the accessed_at the log row got, in APP_TIME_ZONE, the same
+ * expression the rebuild groups access_log by, so the two always agree. accessed_at is set to
+ * `now()` (what its default would give) only so tests can move it with the test clock.
+ *
+ * Locks, in this order: when the statement is parsed, ROW EXCLUSIVE on all three tables (nothing
+ * the app or the rebuild runs takes a table lock that conflicts with it); then the link's
+ * url_mappings row (the UPDATE, `FOR NO KEY UPDATE` strength), held to commit; then its
+ * daily_access_counts row (the upsert). Every redirect to one link waits for the url_mappings row
+ * lock first, so the daily row lock is never contended by another redirect; it adds work inside
+ * that critical section, not a new wait. The new waits are on this same link only: the daily-counts
+ * rebuild's second step holds the row while it reads at most about two days and a quarter of the
+ * link's log, and a delete, disable or enable that queues behind the rebuild's first step can make
+ * a redirect that collides with another in-flight redirect wait until that command gets the lock or
+ * times out (lib/analytics/daily-access-counts.ts, lib/links/link-control.ts). Redirects to other
+ * links are not affected.
  */
 export function redirectStatement(shortCode: string): SQL {
   return sql`
@@ -53,7 +70,13 @@ export function redirectStatement(shortCode: string): SQL {
       RETURNING id, original_url
     ),
     log AS (
-      INSERT INTO access_log (url_mapping_id) SELECT id FROM hit
+      INSERT INTO access_log (url_mapping_id, accessed_at) SELECT id, now() FROM hit
+      RETURNING url_mapping_id, accessed_at
+    ),
+    daily AS (
+      INSERT INTO daily_access_counts (url_mapping_id, day, count)
+      SELECT url_mapping_id, ${accessDay(sql`accessed_at`)}, 1 FROM log
+      ON CONFLICT (url_mapping_id, day) DO UPDATE SET count = daily_access_counts.count + 1
     )
     SELECT id, original_url FROM hit
   `;

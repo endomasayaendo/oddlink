@@ -3,7 +3,8 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { Client } from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
-import { accessLog, urlMappings } from "@/lib/db/schema";
+import { rebuildDailyAccessCounts } from "@/lib/analytics/daily-access-counts";
+import { accessLog, dailyAccessCounts, urlMappings } from "@/lib/db/schema";
 import { issueShortUrl } from "@/lib/links/issue-link";
 import {
   type ControlResult,
@@ -58,6 +59,8 @@ async function insertLink(shortCode: string, fixture: { expiresAt: Date; set?: S
     if (fixture === fixtures.deleted) await db.delete(accessLog).where(eq(accessLog.urlMappingId, id));
     await db.execute(sql`UPDATE url_mappings SET ${fixture.set} WHERE id = ${id}`);
   }
+  // Daily counts for the logs just written, as the redirects that wrote them would have left.
+  await rebuildDailyAccessCounts();
 }
 
 async function setup(fixture: Fixture) {
@@ -88,9 +91,14 @@ async function readRow(shortCode: string) {
     .select({ logs: sql<number>`count(*)::int` })
     .from(accessLog)
     .where(eq(accessLog.urlMappingId, row.id));
+  // The clicks in the link's daily counts; they must always equal its logs.
+  const [{ daily }] = await db
+    .select({ daily: sql<number>`coalesce(sum(${dailyAccessCounts.count}), 0)::int` })
+    .from(dailyAccessCounts)
+    .where(eq(dailyAccessCounts.urlMappingId, row.id));
   const summary: Row =
     row.state === "disabled" ? `disabled:${row.disabledBy!}` : row.state === "deleted" ? `deleted:${row.deletedBy!}` : row.state;
-  return { ...row, logs, summary };
+  return { ...row, logs, daily, summary };
 }
 
 async function expectRow(expected: Row | null, { restamped }: { restamped: boolean }) {
@@ -99,9 +107,9 @@ async function expectRow(expected: Row | null, { restamped }: { restamped: boole
   expect(row?.summary).toBe(expected);
   if (expected.startsWith("deleted")) {
     // Tombstone: short_code kept, data gone, no disable left behind.
-    expect(row).toMatchObject({ originalUrl: null, accessCount: 0, logs: 0, disabledAt: null, disabledBy: null });
+    expect(row).toMatchObject({ originalUrl: null, accessCount: 0, logs: 0, daily: 0, disabledAt: null, disabledBy: null });
   } else {
-    expect(row).toMatchObject({ originalUrl: URL_, accessCount: LOGS, logs: LOGS });
+    expect(row).toMatchObject({ originalUrl: URL_, accessCount: LOGS, logs: LOGS, daily: LOGS });
   }
   const stamp = expected.startsWith("deleted") ? row!.deletedAt : row!.disabledAt;
   if (stamp) expect(stamp.getTime() !== STAMP.getTime()).toBe(restamped);
@@ -120,7 +128,7 @@ async function expectInvariants() {
   `).then((r) => r.rows);
   expect(violations).toBe(0);
   // Another link's data is never touched.
-  expect(await readRow(BYSTANDER)).toMatchObject({ summary: "active", originalUrl: URL_, accessCount: LOGS, logs: LOGS });
+  expect(await readRow(BYSTANDER)).toMatchObject({ summary: "active", originalUrl: URL_, accessCount: LOGS, logs: LOGS, daily: LOGS });
 }
 
 const ok = (changed: boolean): ControlResult => ({ ok: true, changed });
@@ -259,11 +267,12 @@ describe("owner principal", () => {
 });
 
 describe("deleteLink tombstone", () => {
-  it("removes only that link's logs and keeps its short_code", async () => {
+  it("removes only that link's logs and daily counts and keeps its short_code", async () => {
     await setup("active");
+    expect(await readRow(CODE)).toMatchObject({ logs: LOGS, daily: LOGS });
     expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
     const row = await readRow(CODE);
-    expect(row).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
+    expect(row).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0, daily: 0 });
     const [{ orphans }] = await db
       .select({ orphans: sql<number>`count(*)::int` })
       .from(accessLog)
@@ -287,8 +296,10 @@ describe("deleteLink tombstone", () => {
     expect(await readRow(CODE)).toEqual(before);
   });
 
-  it("leaves no orphan logs when a redirect commits while the delete waits for the row lock", async () => {
+  it("leaves no orphan logs or daily counts when a redirect commits while the delete waits for the row lock", async () => {
     await setup("active");
+    // So the redirect's +1 inserts a new daily row, which the delete's start snapshot could not see.
+    await db.execute(sql`DELETE FROM daily_access_counts WHERE url_mapping_id = (SELECT id FROM url_mappings WHERE short_code = ${CODE})`);
     const client = new Client({ connectionString: process.env.DATABASE_URL });
     await client.connect();
     try {
@@ -307,7 +318,7 @@ describe("deleteLink tombstone", () => {
     }
 
     const row = await readRow(CODE);
-    expect(row).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
+    expect(row).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0, daily: 0 });
     const [{ orphans }] = await db
       .select({ orphans: sql<number>`count(*)::int` })
       .from(accessLog)
@@ -317,35 +328,39 @@ describe("deleteLink tombstone", () => {
   });
 });
 
-describe("deleteLink commits the tombstone before removing logs (#176)", () => {
-  // A transaction-scoped advisory lock the log DELETE takes first, so the test decides how long the
-  // log removal lasts. Single-bigint key: deleteLink's own per-link lock uses the two-int form, a
-  // separate key space, so the two never collide.
+describe("deleteLink commits the tombstone before removing logs and daily counts (#176)", () => {
+  // A transaction-scoped advisory lock the log (or daily-count) DELETE takes first, so the test
+  // decides how long that removal lasts. Single-bigint key: deleteLink's own per-link lock uses the
+  // two-int form, a separate key space, so the two never collide.
   const HOLD = 176;
+  type Table = "access_log" | "daily_access_counts";
 
   afterEach(async () => {
-    await db.execute(sql`DROP TRIGGER IF EXISTS before_access_log_delete ON access_log`);
-    await db.execute(sql`DROP FUNCTION IF EXISTS before_access_log_delete()`);
+    await db.execute(sql`DROP TRIGGER IF EXISTS before_delete ON access_log`);
+    await db.execute(sql`DROP TRIGGER IF EXISTS before_delete ON daily_access_counts`);
+    await db.execute(sql`DROP FUNCTION IF EXISTS before_delete()`);
   });
 
-  /** Runs `body` (plpgsql) before every DELETE statement on access_log. */
-  async function beforeLogDeletes(body: string) {
+  /** Runs `body` (plpgsql) before every DELETE statement on `table`. */
+  async function beforeDeletes(table: Table, body: string) {
     await db.execute(
-      sql.raw(`CREATE FUNCTION before_access_log_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body} RETURN NULL; END $$`),
+      sql.raw(`CREATE FUNCTION before_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body} RETURN NULL; END $$`),
     );
-    await db.execute(sql`
-      CREATE TRIGGER before_access_log_delete BEFORE DELETE ON access_log
-      FOR EACH STATEMENT EXECUTE FUNCTION before_access_log_delete()
-    `);
+    await db.execute(sql.raw(`CREATE TRIGGER before_delete BEFORE DELETE ON ${table} FOR EACH STATEMENT EXECUTE FUNCTION before_delete()`));
   }
 
-  // Must finish within DELETE_TIMEOUTS' 5s lock_timeout: the log DELETE waits for HOLD as a lock and
-  // gives up after that long. On the old code (one transaction holding the link's row lock while it
-  // removed the logs) the redirects below wait for that row lock, so the test fails by timeout
-  // (vitest's 5s test timeout or the redirects' 5s statement timeout, whichever fires first).
-  it("redirects to that link and to others do not wait while its logs are removed", async () => {
+  // Must finish within DELETE_TIMEOUTS' 5s lock_timeout: the log (or daily-count) DELETE waits for
+  // HOLD as a lock and gives up after that long. On the old code (one transaction holding the link's
+  // row lock while it removed the logs) the redirects below wait for that row lock, so the test fails
+  // by timeout (vitest's 5s test timeout or the redirects' 5s statement timeout, whichever fires
+  // first). The daily counts are removed while the link's row is locked again, but a redirect never
+  // locks a row that is already a tombstone.
+  it.each([
+    { what: "logs", table: "access_log" },
+    { what: "daily counts", table: "daily_access_counts" },
+  ] as const)("redirects to that link and to others do not wait while its $what are removed", async ({ table }) => {
     await setup("active");
-    await beforeLogDeletes(`PERFORM pg_advisory_xact_lock(${HOLD});`);
+    await beforeDeletes(table, `PERFORM pg_advisory_xact_lock(${HOLD});`);
     const holder = new Client({ connectionString: process.env.DATABASE_URL });
     await holder.connect();
     try {
@@ -356,7 +371,7 @@ describe("deleteLink commits the tombstone before removing logs (#176)", () => {
         settled = true;
       };
       void deleting.then(settle, settle);
-      // The log removal is now stuck behind the advisory lock.
+      // The removal is now stuck behind the advisory lock.
       await waitForLockWait(await backendPid(holder));
 
       // More redirects to the link than the pool has connections, then one to another link. Had the
@@ -379,8 +394,8 @@ describe("deleteLink commits the tombstone before removing logs (#176)", () => {
       await holder.end();
     }
 
-    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
-    expect(await readRow(BYSTANDER)).toMatchObject({ summary: "active", accessCount: LOGS + 1, logs: LOGS + 1 });
+    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0, daily: 0 });
+    expect(await readRow(BYSTANDER)).toMatchObject({ summary: "active", accessCount: LOGS + 1, logs: LOGS + 1, daily: LOGS + 1 });
   });
 
   it("waits for another delete of the same link to finish its log batch, then removes every log left", async () => {
@@ -400,39 +415,51 @@ describe("deleteLink commits the tombstone before removing logs (#176)", () => {
     } finally {
       await holder.end();
     }
-    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
+    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0, daily: 0 });
     await expectInvariants();
   });
 
-  it("a delete interrupted while removing logs leaves the link deleted, and running it again removes the rest", async () => {
-    await setup("active");
-    await beforeLogDeletes(`RAISE EXCEPTION 'log removal interrupted';`);
-    // P0001: raise_exception.
-    await expect(deleteLink(CODE, { actor: "operator" })).rejects.toMatchObject({ cause: { code: "P0001" } });
-    const interrupted = await readRow(CODE);
-    expect(interrupted).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: LOGS });
-    expect((await db.execute(redirectStatement(CODE))).rows).toHaveLength(0);
+  it.each([
+    // Interrupted at the logs, the daily counts are not reached either.
+    { what: "logs", table: "access_log", left: { logs: LOGS, daily: LOGS } },
+    { what: "daily counts", table: "daily_access_counts", left: { logs: 0, daily: LOGS } },
+  ] as const)(
+    "a delete interrupted while removing $what leaves the link deleted, and running it again removes the rest",
+    async ({ table, left }) => {
+      await setup("active");
+      await beforeDeletes(table, `RAISE EXCEPTION 'removal interrupted';`);
+      // P0001: raise_exception.
+      await expect(deleteLink(CODE, { actor: "operator" })).rejects.toMatchObject({ cause: { code: "P0001" } });
+      const interrupted = await readRow(CODE);
+      expect(interrupted).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, ...left });
+      expect((await db.execute(redirectStatement(CODE))).rows).toHaveLength(0);
 
-    await db.execute(sql`DROP TRIGGER before_access_log_delete ON access_log`);
-    // The retry finishes the delete without re-stamping it.
+      await db.execute(sql.raw(`DROP TRIGGER before_delete ON ${table}`));
+      // The retry finishes the delete without re-stamping it.
+      expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
+      expect(await readRow(CODE)).toEqual({ ...interrupted!, logs: 0, daily: 0 });
+      expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(false));
+      await expectInvariants();
+    },
+  );
+
+  it.each([
+    { what: "logs", leftover: { logs: true, daily: false } },
+    { what: "daily counts", leftover: { logs: false, daily: true } },
+  ])("deleting a tombstone that still has $what removes them and keeps who deleted it", async ({ leftover }) => {
+    await setup("deleted");
+    const before = await readRow(CODE);
+    expect(before).toMatchObject({ summary: "deleted:owner", logs: 0, daily: 0 });
+    if (leftover.logs) await db.insert(accessLog).values(Array.from({ length: LOGS }, () => ({ urlMappingId: before!.id })));
+    if (leftover.daily) await db.insert(dailyAccessCounts).values({ urlMappingId: before!.id, day: "2026-01-01", count: LOGS });
+
     expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
-    expect(await readRow(CODE)).toEqual({ ...interrupted!, logs: 0 });
+    expect(await readRow(CODE)).toEqual(before);
     expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(false));
     await expectInvariants();
   });
 
-  it("deleting a tombstone that still has logs removes them and keeps who deleted it", async () => {
-    await setup("deleted");
-    const before = await readRow(CODE);
-    expect(before).toMatchObject({ summary: "deleted:owner", logs: 0 });
-    await db.insert(accessLog).values(Array.from({ length: LOGS }, () => ({ urlMappingId: before!.id })));
-
-    expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
-    expect(await readRow(CODE)).toEqual(before);
-    await expectInvariants();
-  });
-
-  it("removes the logs in batches, each in its own transaction", async () => {
+  it("removes the logs in batches, each in its own transaction, then the daily counts in one more", async () => {
     await setup("active");
     const { id } = (await readRow(CODE))!;
     // Two full batches and one more row.
@@ -443,8 +470,8 @@ describe("deleteLink commits the tombstone before removing logs (#176)", () => {
 
     expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
 
-    expect(transaction).toHaveBeenCalledTimes(3);
-    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
+    expect(transaction).toHaveBeenCalledTimes(4);
+    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0, daily: 0 });
     await expectInvariants();
   });
 });
@@ -509,10 +536,13 @@ describe("deleteLink log removal timeouts", () => {
 
     expect(await deleteLink(CODE, { actor: "operator" })).toEqual(ok(true));
 
-    // One transaction, the only log batch: the tombstone is a statement of its own outside
-    // db.transaction, under the pool's statement timeout.
-    expect(seen).toEqual([{ statement_timeout: "5min", lock_timeout: "5s" }]);
-    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0 });
+    // Two transactions, the only log batch and the daily counts: the tombstone is a statement of its
+    // own outside db.transaction, under the pool's statement timeout.
+    expect(seen).toEqual([
+      { statement_timeout: "5min", lock_timeout: "5s" },
+      { statement_timeout: "5min", lock_timeout: "5s" },
+    ]);
+    expect(await readRow(CODE)).toMatchObject({ summary: "deleted:operator", originalUrl: null, accessCount: 0, logs: 0, daily: 0 });
     await expectInvariants();
   });
 

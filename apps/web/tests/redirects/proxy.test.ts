@@ -6,6 +6,7 @@ import { db } from "@/lib/db";
 import { accessLog, urlMappings } from "@/lib/db/schema";
 import { NO_STORE_CACHE_CONTROL, NOT_FOUND_CACHE_CONTROL } from "@/lib/middleware/utils/rewrite-not-found";
 import { config, proxy } from "@/proxy";
+import { logsOf } from "../utils/access-log";
 import { resetUrlTables } from "../utils/reset-db";
 import { stubGonePages } from "../utils/stub-gone-page";
 
@@ -20,7 +21,6 @@ const past = () => new Date(Date.now() - 86_400_000);
 const countOf = async (shortCode: string) =>
   (await db.query.urlMappings.findFirst({ where: eq(urlMappings.shortCode, shortCode) }))!.accessCount;
 
-const logsOf = (urlMappingId: number) => db.$count(accessLog, eq(accessLog.urlMappingId, urlMappingId));
 
 function request(path: string, method = "GET", headers: Record<string, string> = {}) {
   return { res: proxy(new NextRequest(`http://localhost:3000${path}`, { method, headers })) };

@@ -6,8 +6,8 @@ import type { LinkActor } from "@/lib/links/link-state";
  * The only module that changes a link's state: disable, enable and delete (tombstone).
  * Every rule (who may override or clear whose disable, tombstoning) is enforced in the WHERE clause
  * of the writing statement, and the failure reason is derived from the row that same statement
- * locked. Nothing is checked first and written afterwards. A delete clears logs only after its
- * tombstone statement has found the row deleted, and only that row's (see deleteLink).
+ * locked. Nothing is checked first and written afterwards. A delete clears logs and daily counts
+ * only after its tombstone statement has found the row deleted, and only that row's (see deleteLink).
  */
 
 /** Who is acting. `owner` is not supported yet and is rejected. */
@@ -75,17 +75,21 @@ export async function enableLink(shortCode: string, principal: Principal): Promi
 /**
  * Deletes a link irreversibly: the row stays as a tombstone that keeps its short_code forever (so
  * the phrase is never issued again), its URL and count are cleared, any disable is dropped, and
- * its access_log rows are removed. `changed: true` when this call made the tombstone or removed logs
- * that an earlier, interrupted delete left behind; deleting a clean tombstone again is
- * `changed: false`.
+ * its access_log and daily_access_counts rows are removed. `changed: true` when this call made the
+ * tombstone or removed logs or daily counts that an earlier, interrupted delete left behind;
+ * deleting a clean tombstone again is `changed: false`.
  *
  * (1) The tombstone is one statement committed on its own, so the row lock that redirects to this
  * link wait for is held only as long as that statement, never while the logs are removed. A
  * heavily clicked link may have far more logs than fit in a short statement, and redirects waiting
  * on its row hold their pool connections until their own statement timeout; enough of them would
- * starve redirects of every other link too (#176). With every url_mappings row lock held by one
- * short statement, the redirect statement needs no lock_timeout of its own (setting one per
- * statement would cost the hot path a transaction and extra round trips).
+ * starve redirects of every other link too (#176). The delete itself holds a live link's row lock
+ * for one short statement only, so the redirect statement needs no lock_timeout of its own
+ * (setting one per statement would cost the hot path a transaction and extra round trips). One
+ * exception: while the daily-counts rebuild's history step holds the row FOR KEY SHARE (see
+ * lib/analytics/daily-access-counts.ts), this statement queues behind it, and a redirect to this
+ * link that collides with another in-flight redirect queues behind this statement until it gets the
+ * lock or hits the pool's statement timeout. disableLink and enableLink behave the same way.
  *
  * (2) The logs are removed afterwards, in later statements. None is left behind: once (1) has
  * committed, isActiveLink excludes the row, so a redirect that waited for the lock re-checks the
@@ -94,15 +98,22 @@ export async function enableLink(shortCode: string, principal: Principal): Promi
  * COMMITTED with a fresh snapshot, and sees every such row. (A single CTE doing both would not: its
  * DELETE would use the snapshot taken before the tombstone UPDATE waited for the lock.)
  *
- * If (2) fails part-way, the link is already deleted and stays so; running deleteLink again on the
- * tombstone removes the remaining logs, without re-stamping who deleted it or when. Two deletes of
- * the same link running at once take turns on each batch of (2) (see deleteAccessLogs); each either
- * returns once no log of the link is left or fails (e.g. on lock_timeout) and can be run again.
+ * (3) The daily counts are removed last, in a transaction of their own (see deleteDailyCounts). As
+ * with the logs, a fresh snapshot taken after (1) committed sees every daily row a redirect or a
+ * daily-counts rebuild step wrote before (1) got the row lock (both hold that lock while they write,
+ * so (1) waits for them), and nothing adds one afterwards: redirects skip the tombstone, and a
+ * rebuild step that locks it removes the link's daily rows instead of writing any.
  *
- * deleteLink commits in pieces, each on a pooled connection of its own: (1) and every batch of (2)
- * are separate transactions. It cannot be composed into an outer transaction (such as the account
- * deletion in ADR 0003): a caller that needs one must tombstone inside it and remove the logs after
- * it commits, the way this function does.
+ * If (2) or (3) fails part-way, the link is already deleted and stays so; running deleteLink again
+ * on the tombstone removes the remaining logs and daily counts, without re-stamping who deleted it
+ * or when. Two deletes of the same link running at once take turns on each batch of (2) (see
+ * deleteAccessLogs) and on (3); each either returns once no log or daily count of the link is left
+ * or fails (e.g. on lock_timeout) and can be run again.
+ *
+ * deleteLink commits in pieces, each on a pooled connection of its own: (1), every batch of (2) and
+ * (3) are separate transactions. It cannot be composed into an outer transaction (such as the
+ * account deletion in ADR 0003): a caller that needs one must tombstone inside it and remove the
+ * logs and daily counts after it commits, the way this function does.
  */
 export async function deleteLink(shortCode: string, principal: DeletePrincipal): Promise<ControlResult> {
   const actor = supportedActor(principal);
@@ -118,8 +129,10 @@ export async function deleteLink(shortCode: string, principal: DeletePrincipal):
   const { outcome, id } = rows[0];
   if (outcome !== "changed" && outcome !== "deleted") return toResult(outcome);
   // (2) Remove this link's logs: those of the tombstone just made, or any an earlier delete left.
-  const removed = await deleteAccessLogs(id!);
-  return toResult(outcome === "changed" || removed > 0 ? "changed" : "unchanged");
+  const logs = await deleteAccessLogs(id!);
+  // (3) Then its daily counts, likewise.
+  const days = await deleteDailyCounts(id!);
+  return toResult(outcome === "changed" || logs > 0 || days > 0 ? "changed" : "unchanged");
 }
 
 /** Rows removed per log DELETE. Exported so tests can make a link need more than one batch. */
@@ -185,11 +198,39 @@ async function deleteAccessLogs(urlMappingId: string): Promise<number> {
 }
 
 /**
- * Timeouts for each log DELETE batch. A batch is usually far quicker than the pool's statement
- * timeout, but on a slow or busy database a timeout there would fail the delete again on every retry;
- * five minutes still ends a runaway statement. Waiting for a lock (the advisory lock of a concurrent
- * delete of the same link, or log rows something else holds) keeps a five-second bound, so a batch
- * gives up rather than queue. `set_config(..., true)` is `SET LOCAL`: both revert when the
+ * Removes every daily_access_counts row of a tombstoned link in one transaction and returns how many
+ * it removed. A link has at most one row per day it was clicked, so one statement suffices.
+ *
+ * It first locks the link's url_mappings row `FOR UPDATE`, the same strength as the tombstone
+ * statement, so its locks come in the order every writer of daily rows uses (the link's row, then
+ * its daily rows: redirects, both steps of the daily-counts rebuild in
+ * lib/analytics/daily-access-counts.ts, and this). The lock conflicts with both rebuild steps, so
+ * a rebuild step that found the tombstone and removes its daily rows, or a concurrent delete of the
+ * same link, takes turns with this one instead of deleting the same rows at the same time. No
+ * redirect that starts after the tombstone committed waits for it: such a redirect never locks a
+ * row that is already a tombstone in its snapshot.
+ * The DELETE runs after the lock, with a fresh snapshot. Waiting is bounded by DELETE_TIMEOUTS'
+ * lock_timeout.
+ */
+async function deleteDailyCounts(urlMappingId: string): Promise<number> {
+  return db.transaction(async (tx) => {
+    await tx.execute(DELETE_TIMEOUTS);
+    await tx.execute(sql`SELECT 1 FROM url_mappings WHERE id = ${urlMappingId} FOR UPDATE`);
+    const { rows } = await tx.execute<{ removed: number }>(sql`
+      WITH gone AS (DELETE FROM daily_access_counts WHERE url_mapping_id = ${urlMappingId} RETURNING 1)
+      SELECT count(*)::int AS removed FROM gone
+    `);
+    return rows[0].removed;
+  });
+}
+
+/**
+ * Timeouts for each log DELETE batch and the daily-count DELETE. A batch is usually far quicker than
+ * the pool's statement timeout, but on a slow or busy database a timeout there would fail the delete
+ * again on every retry; five minutes still ends a runaway statement. Waiting for a lock (the advisory
+ * lock of a concurrent delete of the same link, log rows something else holds, or the link's row
+ * while a daily-counts rebuild step or another delete holds it) keeps a five-second bound, so a
+ * batch gives up rather than queue. `set_config(..., true)` is `SET LOCAL`: both revert when the
  * transaction ends, so the connection returns to the pool with its usual timeouts, also behind a
  * transaction-mode pooler.
  */

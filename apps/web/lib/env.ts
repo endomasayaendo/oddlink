@@ -207,19 +207,22 @@ function productionDatabaseUrl(allowLocal: boolean) {
   });
 }
 
-const timeZoneValue = z.string().refine(
-  (value) => {
-    // Postgres reads "+09:00" as a POSIX offset with the sign inverted, so only IANA names pass.
-    if (/^[+-]/.test(value)) return false;
-    try {
-      new Intl.DateTimeFormat("en", { timeZone: value });
-      return true;
-    } catch {
-      return false;
-    }
-  },
-  { error: "must be an IANA time zone name such as Asia/Tokyo or UTC" },
-);
+/**
+ * Whether `value` is a time zone name Node knows, and not an offset: Postgres reads "+09:00" as a
+ * POSIX offset with the sign inverted, so only IANA names pass. Postgres may still reject a name
+ * Node accepts (US/Pacific-New, say); the rebuild command checks with the database too.
+ */
+export function isIanaTimeZone(value: string): boolean {
+  if (/^[+-]/.test(value)) return false;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const timeZoneValue = z.string().refine(isIanaTimeZone, { error: "must be an IANA time zone name such as Asia/Tokyo or UTC" });
 
 // Opaque secret: only checked for presence and shape, and never echoed in messages.
 const safeBrowsingKeyValue = z.string().regex(/^\S+$/, { error: "must not contain whitespace" });

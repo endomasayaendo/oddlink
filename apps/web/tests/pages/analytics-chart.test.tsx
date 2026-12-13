@@ -3,7 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import AnalyticsPage from "@/app/analytics/[shortCode]/page";
 import { db } from "@/lib/db";
-import { accessLog, urlMappings } from "@/lib/db/schema";
+import { urlMappings } from "@/lib/db/schema";
+import { insertAccessLogs } from "../utils/access-log";
 import { resetUrlTables } from "../utils/reset-db";
 
 resetUrlTables();
@@ -40,7 +41,7 @@ describe("analytics page daily clicks", () => {
       .insert(urlMappings)
       .values({ shortCode: "busy-link", originalUrl: "https://example.com/b", accessCount: 3 })
       .returning();
-    await db.insert(accessLog).values([
+    await insertAccessLogs([
       // 10:00 in Asia/Tokyo, so each lands on the same calendar day in APP_TIME_ZONE.
       { urlMappingId: link!.id, accessedAt: new Date("2026-11-04T01:00:00Z") },
       { urlMappingId: link!.id, accessedAt: new Date("2026-11-05T01:00:00Z") },
