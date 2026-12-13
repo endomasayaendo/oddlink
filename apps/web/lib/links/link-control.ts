@@ -83,10 +83,13 @@ export async function enableLink(shortCode: string, principal: Principal): Promi
  * link wait for is held only as long as that statement, never while the logs are removed. A
  * heavily clicked link may have far more logs than fit in a short statement, and redirects waiting
  * on its row hold their pool connections until their own statement timeout; enough of them would
- * starve redirects of every other link too (#176). With the delete holding a live link's row lock
- * for one short statement only (the daily-counts rebuild bounds its own hold on the row; see
- * lib/analytics/daily-access-counts.ts), the redirect statement needs no lock_timeout of its own
- * (setting one per statement would cost the hot path a transaction and extra round trips).
+ * starve redirects of every other link too (#176). The delete itself holds a live link's row lock
+ * for one short statement only, so the redirect statement needs no lock_timeout of its own
+ * (setting one per statement would cost the hot path a transaction and extra round trips). One
+ * exception: while the daily-counts rebuild's history step holds the row FOR KEY SHARE (see
+ * lib/analytics/daily-access-counts.ts), this statement queues behind it, and a redirect to this
+ * link that collides with another in-flight redirect queues behind this statement until it gets the
+ * lock or hits the pool's statement timeout. disableLink and enableLink behave the same way.
  *
  * (2) The logs are removed afterwards, in later statements. None is left behind: once (1) has
  * committed, isActiveLink excludes the row, so a redirect that waited for the lock re-checks the
@@ -204,7 +207,8 @@ async function deleteAccessLogs(urlMappingId: string): Promise<number> {
  * lib/analytics/daily-access-counts.ts, and this). The lock conflicts with both rebuild steps, so
  * a rebuild step that found the tombstone and removes its daily rows, or a concurrent delete of the
  * same link, takes turns with this one instead of deleting the same rows at the same time. No
- * redirect waits for it: a redirect never locks a row that is already a tombstone in its snapshot.
+ * redirect that starts after the tombstone committed waits for it: such a redirect never locks a
+ * row that is already a tombstone in its snapshot.
  * The DELETE runs after the lock, with a fresh snapshot. Waiting is bounded by DELETE_TIMEOUTS'
  * lock_timeout.
  */

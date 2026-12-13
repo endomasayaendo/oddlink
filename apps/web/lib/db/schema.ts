@@ -66,9 +66,8 @@ export const accessLog = pgTable(
  * of access_log.accessed_at in APP_TIME_ZONE. The redirect statement (lib/links/resolve-link.ts)
  * adds 1 in the same statement that writes the log row, and deleteLink removes a link's rows after
  * its logs, so each row of a link that is not deleted equals the count of that link's access_log
- * rows on that day. Rows written
- * under another APP_TIME_ZONE, or missing for clicks from before this table existed, are fixed by
- * the rebuild command (lib/analytics/daily-access-counts.ts).
+ * rows on that day. Rows written under another APP_TIME_ZONE, or missing for clicks from before
+ * this table existed, are fixed by the rebuild command (lib/analytics/daily-access-counts.ts).
  */
 export const dailyAccessCounts = pgTable(
   "daily_access_counts",

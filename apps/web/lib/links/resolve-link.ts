@@ -54,9 +54,12 @@ function redirectableLink(shortCode: string): SQL {
  * url_mappings row (the UPDATE, `FOR NO KEY UPDATE` strength), held to commit; then its
  * daily_access_counts row (the upsert). Every redirect to one link waits for the url_mappings row
  * lock first, so the daily row lock is never contended by another redirect; it adds work inside
- * that critical section, not a new wait. The one new wait is the daily-counts rebuild's second step
- * on this same link, which holds the row while it reads at most about two days and a quarter of
- * the link's log (lib/analytics/daily-access-counts.ts); redirects to other links are not affected.
+ * that critical section, not a new wait. The new waits are on this same link only: the daily-counts
+ * rebuild's second step holds the row while it reads at most about two days and a quarter of the
+ * link's log, and a delete, disable or enable that queues behind the rebuild's first step can make
+ * a redirect that collides with another in-flight redirect wait until that command gets the lock or
+ * times out (lib/analytics/daily-access-counts.ts, lib/links/link-control.ts). Redirects to other
+ * links are not affected.
  */
 export function redirectStatement(shortCode: string): SQL {
   return sql`
