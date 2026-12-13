@@ -13,22 +13,30 @@ import {
 // drizzle-orm's, with the same folder and bookkeeping table) and the same connection rules
 // (lib/db/migration-credentials.ts), and adds what an unattended run needs:
 //
-// - A lock timeout, set with SET in the migration's own session. Every pending migration is applied
-//   in one transaction, and a DDL statement that waits for a lock (0006 takes ACCESS EXCLUSIVE on
-//   every table) makes every redirect that touches the table queue behind it. A startup parameter
+// - A lock timeout and a statement timeout, set with SET in the migration's own session (so they
+//   override any default for the role or database). Every pending migration is applied in one
+//   transaction, and a DDL statement that waits for a lock (0006 takes ACCESS EXCLUSIVE on every
+//   table) makes every redirect that touches the table queue behind it. A startup parameter
 //   (PGOPTIONS) is not enough: poolers may drop it, and the session pooler is the URL to use here.
-// - Retries when that timeout (or a deadlock) ends the attempt. The transaction rolls back whole, so
-//   an attempt either applies every pending migration or none.
+// - Retries when the lock timeout (or a deadlock) ends the attempt. The transaction rolls back whole,
+//   so an attempt either applies every pending migration or none.
 // - A session advisory lock, so two runs never apply the same migrations at once (drizzle reads the
-//   last applied migration before its transaction starts).
-// - A readable failure. drizzle-kit migrate exits 1 without printing the database error.
+//   last applied migration before its transaction starts). It is taken with pg_try_advisory_lock in
+//   a bounded loop, so "another run is migrating" reads differently from a table lock timeout.
+// - A clean session at the end: through a pooler the server session may outlive this connection, so
+//   the advisory lock and both timeouts are released and reset before disconnecting.
+// - A readable failure. drizzle-kit migrate exits 1 without printing the database error. With
+//   --codes-only (used in CI, whose logs are public) only the SQLSTATE is printed, never the
+//   server's message, which can quote data or object names.
 
 export const EXIT = { ok: 0, failed: 1, usage: 2 } as const;
 export type ExitCode = (typeof EXIT)[keyof typeof EXIT];
 
-export const USAGE = "usage: migrate-deploy [--lock-timeout <duration, e.g. 3s>]";
+export const USAGE =
+  "usage: migrate-deploy [--lock-timeout <duration, e.g. 3s>] [--statement-timeout <duration, e.g. 15min>] [--codes-only]";
 export const DEFAULT_LOCK_TIMEOUT = "3s";
-/** Arbitrary, fixed key for pg_advisory_lock: only runs of this command take it. */
+export const DEFAULT_STATEMENT_TIMEOUT = "15min";
+/** Arbitrary, fixed key for the advisory lock: only runs of this command take it. */
 export const MIGRATION_LOCK_KEY = "4807101101";
 const MIGRATIONS_FOLDER = "./drizzle";
 
@@ -46,34 +54,65 @@ export type MigrateDeps = {
   sleep: (ms: number) => Promise<void>;
   attempts: number;
   retryDelayMs: number;
+  /** How long to wait for another run's advisory lock, and how often to ask for it meanwhile. */
+  migrationLockWaitMs: number;
+  migrationLockPollMs: number;
 };
 
+/** drizzle-orm's migrator (the one drizzle-kit migrate runs) over `folder`, on the given client. */
+export function migrateFolder(folder: string): MigrateDeps["migrate"] {
+  return (client) => drizzleMigrate(drizzle(client), { migrationsFolder: folder });
+}
+
 const defaultDeps: MigrateDeps = {
-  migrate: (client) => drizzleMigrate(drizzle(client), { migrationsFolder: MIGRATIONS_FOLDER }),
+  migrate: migrateFolder(MIGRATIONS_FOLDER),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   attempts: 3,
   retryDelayMs: 15_000,
+  migrationLockWaitMs: 60_000,
+  migrationLockPollMs: 2_000,
 };
 
-type Args = { kind: "run"; lockTimeout: string } | { kind: "help" } | { kind: "usage_error"; message: string };
+/** Another run holds the advisory lock for longer than `migrationLockWaitMs`. */
+export class MigrationLockBusyError extends Error {
+  constructor(readonly waitedMs: number) {
+    super("another migration run holds the migration lock");
+    this.name = "MigrationLockBusyError";
+  }
+}
+
+type RunArgs = { kind: "run"; lockTimeout: string; statementTimeout: string; codesOnly: boolean };
+type Args = RunArgs | { kind: "help" } | { kind: "usage_error"; message: string };
+
+// A positive duration Postgres reads the same way; 0 would turn the timeout off.
+const DURATION = /^[1-9][0-9]*(ms|s|min|h)?$/;
 
 export function parseArgs(argv: readonly string[]): Args {
-  let lockTimeout = DEFAULT_LOCK_TIMEOUT;
+  const run: RunArgs = {
+    kind: "run",
+    lockTimeout: DEFAULT_LOCK_TIMEOUT,
+    statementTimeout: DEFAULT_STATEMENT_TIMEOUT,
+    codesOnly: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") return { kind: "help" };
-    if (arg === "--lock-timeout") {
+    if (arg === "--codes-only") {
+      run.codesOnly = true;
+      continue;
+    }
+    if (arg === "--lock-timeout" || arg === "--statement-timeout") {
       const value = argv[++i];
-      // A positive duration Postgres reads the same way; 0 would turn the timeout off.
-      if (value === undefined || !/^[1-9][0-9]*(ms|s|min)?$/.test(value)) {
-        return { kind: "usage_error", message: "--lock-timeout needs a positive duration such as 3s or 3000ms" };
+      if (value === undefined || !DURATION.test(value)) {
+        return { kind: "usage_error", message: `${arg} needs a positive duration such as 3s, 3000ms or 15min` };
       }
-      lockTimeout = value;
+      if (arg === "--lock-timeout") run.lockTimeout = value;
+      else run.statementTimeout = value;
       continue;
     }
     return { kind: "usage_error", message: `unknown argument: ${arg}` };
   }
-  return { kind: "run", lockTimeout };
+  return run;
 }
 
 /** node-postgres settings for the credentials drizzle.config.ts would use. */
@@ -96,13 +135,14 @@ function databaseError(err: unknown): DatabaseError | undefined {
 }
 
 /**
- * Describes a failure without connection details: for a Postgres error its SQLSTATE and message
- * (server text, which never contains the connection string), otherwise only a code such as
- * ECONNREFUSED. pg's client-side errors can name the host, so their messages are not printed.
+ * Describes a failure without connection details: for a Postgres error its SQLSTATE and, unless
+ * `codesOnly`, the server's message (server text, which never contains the connection string but can
+ * quote object names or data); otherwise only a code such as ECONNREFUSED. pg's client-side errors
+ * can name the host, so their messages are never printed.
  */
-export function describeFailure(err: unknown): string {
+export function describeFailure(err: unknown, codesOnly = false): string {
   const dbError = databaseError(err);
-  if (dbError) return `${dbError.code ?? "unknown"} ${dbError.message}`;
+  if (dbError) return codesOnly ? (dbError.code ?? "unknown") : `${dbError.code ?? "unknown"} ${dbError.message}`;
   return errorCode(err) ?? "unknown error (details withheld: they may contain connection details)";
 }
 
@@ -115,17 +155,57 @@ async function appliedCount(client: Client): Promise<number> {
   return result.rows[0].n;
 }
 
-async function attempt(config: ClientConfig, lockTimeout: string, io: MigrateIo, deps: MigrateDeps) {
+/**
+ * Takes the session advisory lock, asking again every `migrationLockPollMs` until
+ * `migrationLockWaitMs` has passed. pg_try_advisory_lock never waits, so lock_timeout plays no part.
+ */
+async function takeMigrationLock(client: Client, deps: MigrateDeps) {
+  const started = Date.now();
+  for (;;) {
+    const { rows } = await client.query<{ locked: boolean }>("SELECT pg_try_advisory_lock($1::bigint) AS locked", [
+      MIGRATION_LOCK_KEY,
+    ]);
+    if (rows[0].locked) return;
+    const waited = Date.now() - started;
+    if (waited >= deps.migrationLockWaitMs) throw new MigrationLockBusyError(waited);
+    await deps.sleep(Math.min(deps.migrationLockPollMs, deps.migrationLockWaitMs - waited));
+  }
+}
+
+/**
+ * Leaves the server session as it found it. Through a pooler (Supabase's session pooler) the server
+ * session can be handed to the next client after this one disconnects, so the advisory lock and the
+ * timeouts must not stay behind. Each step runs on its own and may fail (the connection may already
+ * be gone, and then there is nothing left to reset).
+ */
+export async function resetSession(client: Client) {
+  for (const statement of ["SELECT pg_advisory_unlock_all()", "RESET lock_timeout", "RESET statement_timeout"]) {
+    try {
+      await client.query(statement);
+    } catch {
+      // Nothing to do: the session is ending either way.
+    }
+  }
+}
+
+async function attempt(config: ClientConfig, args: RunArgs, io: MigrateIo, deps: MigrateDeps) {
   const client = new Client(config);
   // A connection Postgres ends (idle timeout, restart) emits `error`; the next query fails anyway.
   client.on("error", () => {});
+  let connected = false;
   try {
     await client.connect();
-    await client.query("SELECT set_config('lock_timeout', $1, false)", [lockTimeout]);
-    const { rows } = await client.query<{ value: string }>("SELECT current_setting('lock_timeout') AS value");
-    io.stdout(`lock_timeout for this session: ${rows[0].value}`);
-    // Waits for another run under the lock timeout above, like any other lock.
-    await client.query("SELECT pg_advisory_lock($1::bigint)", [MIGRATION_LOCK_KEY]);
+    connected = true;
+    // Session-level SET: it overrides a default set on the role or database (ALTER ROLE ... SET).
+    await client.query("SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)", [
+      args.lockTimeout,
+      args.statementTimeout,
+    ]);
+    const { rows } = await client.query<{ lock: string; statement: string }>(
+      "SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement",
+    );
+    io.stdout(`session settings: lock_timeout=${rows[0].lock}, statement_timeout=${rows[0].statement}`);
+    await takeMigrationLock(client, deps);
     const before = await appliedCount(client);
     await deps.migrate(client);
     const after = await appliedCount(client);
@@ -135,7 +215,8 @@ async function attempt(config: ClientConfig, lockTimeout: string, io: MigrateIo,
         : `applied ${after - before} migration(s) (${after} applied in total)`,
     );
   } finally {
-    // Ending the session also releases the advisory lock.
+    // A client that never connected would queue these queries forever.
+    if (connected) await resetSession(client);
     await client.end().catch(() => {});
   }
 }
@@ -172,11 +253,17 @@ export async function main(
 
   for (let n = 1; ; n++) {
     try {
-      await attempt(config, args.lockTimeout, io, deps);
+      await attempt(config, args, io, deps);
       return EXIT.ok;
     } catch (err) {
+      if (err instanceof MigrationLockBusyError) {
+        io.stderr(
+          `error: another migration run holds the migration lock (waited ${Math.round(err.waitedMs / 1000)}s); nothing was applied. Run it again once that run has finished`,
+        );
+        return EXIT.failed;
+      }
       const reason = RETRYABLE.get(errorCode(err) ?? "");
-      const failure = describeFailure(err);
+      const failure = describeFailure(err, args.codesOnly);
       if (reason === undefined || n >= deps.attempts) {
         io.stderr(`error: migration failed (attempt ${n} of ${deps.attempts}): ${failure}`);
         if (reason !== undefined) {
