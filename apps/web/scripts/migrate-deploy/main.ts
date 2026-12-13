@@ -14,7 +14,8 @@ import {
 // (lib/db/migration-credentials.ts), and adds what an unattended run needs:
 //
 // - A lock timeout and a statement timeout, set with SET in the migration's own session (so they
-//   override any default for the role or database). Every pending migration is applied in one
+//   override any default for the role or database), and an idle-in-transaction timeout, so a run
+//   that stalls inside its transaction (holding every lock it has taken) is ended by the server. Every pending migration is applied in one
 //   transaction, and a DDL statement that waits for a lock (0006 takes ACCESS EXCLUSIVE on every
 //   table) makes every redirect that touches the table queue behind it. A startup parameter
 //   (PGOPTIONS) is not enough: poolers may drop it, and the session pooler is the URL to use here.
@@ -24,7 +25,7 @@ import {
 //   last applied migration before its transaction starts). It is taken with pg_try_advisory_lock in
 //   a bounded loop, so "another run is migrating" reads differently from a table lock timeout.
 // - A clean session at the end: through a pooler the server session may outlive this connection, so
-//   the advisory lock and both timeouts are released and reset before disconnecting.
+//   the advisory lock and the timeouts are released and reset before disconnecting.
 // - A readable failure. drizzle-kit migrate exits 1 without printing the database error. With
 //   --codes-only (used in CI, whose logs are public) only the SQLSTATE is printed, never the
 //   server's message, which can quote data or object names.
@@ -36,6 +37,13 @@ export const USAGE =
   "usage: migrate-deploy [--lock-timeout <duration, e.g. 3s>] [--statement-timeout <duration, e.g. 15min>] [--codes-only]";
 export const DEFAULT_LOCK_TIMEOUT = "3s";
 export const DEFAULT_STATEMENT_TIMEOUT = "15min";
+/**
+ * idle_in_transaction_session_timeout for the migration's session. The migrator sends its statements
+ * back to back, so a minute of silence inside the transaction means the client is stuck, and the
+ * locks it holds would otherwise block redirects until the connection dies. Written as Postgres
+ * prints it.
+ */
+export const IDLE_IN_TRANSACTION_TIMEOUT = "1min";
 /** Arbitrary, fixed key for the advisory lock: only runs of this command take it. */
 export const MIGRATION_LOCK_KEY = "4807101101";
 const MIGRATIONS_FOLDER = "./drizzle";
@@ -57,6 +65,8 @@ export type MigrateDeps = {
   /** How long to wait for another run's advisory lock, and how often to ask for it meanwhile. */
   migrationLockWaitMs: number;
   migrationLockPollMs: number;
+  /** The clock for the advisory lock wait (milliseconds). */
+  now: () => number;
 };
 
 /** drizzle-orm's migrator (the one drizzle-kit migrate runs) over `folder`, on the given client. */
@@ -71,6 +81,7 @@ const defaultDeps: MigrateDeps = {
   retryDelayMs: 15_000,
   migrationLockWaitMs: 60_000,
   migrationLockPollMs: 2_000,
+  now: Date.now,
 };
 
 /** Another run holds the advisory lock for longer than `migrationLockWaitMs`. */
@@ -160,13 +171,13 @@ async function appliedCount(client: Client): Promise<number> {
  * `migrationLockWaitMs` has passed. pg_try_advisory_lock never waits, so lock_timeout plays no part.
  */
 async function takeMigrationLock(client: Client, deps: MigrateDeps) {
-  const started = Date.now();
+  const started = deps.now();
   for (;;) {
     const { rows } = await client.query<{ locked: boolean }>("SELECT pg_try_advisory_lock($1::bigint) AS locked", [
       MIGRATION_LOCK_KEY,
     ]);
     if (rows[0].locked) return;
-    const waited = Date.now() - started;
+    const waited = deps.now() - started;
     if (waited >= deps.migrationLockWaitMs) throw new MigrationLockBusyError(waited);
     await deps.sleep(Math.min(deps.migrationLockPollMs, deps.migrationLockWaitMs - waited));
   }
@@ -179,7 +190,12 @@ async function takeMigrationLock(client: Client, deps: MigrateDeps) {
  * be gone, and then there is nothing left to reset).
  */
 export async function resetSession(client: Client) {
-  for (const statement of ["SELECT pg_advisory_unlock_all()", "RESET lock_timeout", "RESET statement_timeout"]) {
+  for (const statement of [
+    "SELECT pg_advisory_unlock_all()",
+    "RESET lock_timeout",
+    "RESET statement_timeout",
+    "RESET idle_in_transaction_session_timeout",
+  ]) {
     try {
       await client.query(statement);
     } catch {
@@ -197,14 +213,16 @@ async function attempt(config: ClientConfig, args: RunArgs, io: MigrateIo, deps:
     await client.connect();
     connected = true;
     // Session-level SET: it overrides a default set on the role or database (ALTER ROLE ... SET).
-    await client.query("SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)", [
-      args.lockTimeout,
-      args.statementTimeout,
-    ]);
-    const { rows } = await client.query<{ lock: string; statement: string }>(
-      "SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement",
+    await client.query(
+      "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false), set_config('idle_in_transaction_session_timeout', $3, false)",
+      [args.lockTimeout, args.statementTimeout, IDLE_IN_TRANSACTION_TIMEOUT],
     );
-    io.stdout(`session settings: lock_timeout=${rows[0].lock}, statement_timeout=${rows[0].statement}`);
+    const { rows } = await client.query<{ lock: string; statement: string; idle: string }>(
+      "SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement, current_setting('idle_in_transaction_session_timeout') AS idle",
+    );
+    io.stdout(
+      `session settings: lock_timeout=${rows[0].lock}, statement_timeout=${rows[0].statement}, idle_in_transaction_session_timeout=${rows[0].idle}`,
+    );
     await takeMigrationLock(client, deps);
     const before = await appliedCount(client);
     await deps.migrate(client);

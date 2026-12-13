@@ -5,6 +5,7 @@ import {
   DEFAULT_STATEMENT_TIMEOUT,
   describeFailure,
   EXIT,
+  IDLE_IN_TRANSACTION_TIMEOUT,
   main,
   MIGRATION_LOCK_KEY,
   type MigrateDeps,
@@ -70,10 +71,16 @@ async function lockUrlMappings(client: Client) {
 }
 
 async function timeouts(client: Client) {
-  const { rows } = await client.query<{ lock: string; statement: string }>(
-    "SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement",
+  const { rows } = await client.query<{ lock: string; statement: string; idle: string }>(
+    "SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement, current_setting('idle_in_transaction_session_timeout') AS idle",
   );
   return rows[0];
+}
+
+/** A fake clock for the advisory lock wait: sleeping advances it. */
+function clock() {
+  let t = 0;
+  return { now: () => t, sleep: async (ms: number) => void (t += ms) };
 }
 
 const fast: Partial<MigrateDeps> = { sleep: async () => {}, retryDelayMs: 0 };
@@ -115,7 +122,9 @@ describe("migrate-deploy main", () => {
   it("applies nothing when nothing is pending, under the timeouts it was given", async () => {
     const t = io();
     expect(await main(["--lock-timeout", "2500ms", "--statement-timeout", "10min"], source, t.io)).toBe(EXIT.ok);
-    expect(t.out[0]).toBe("session settings: lock_timeout=2500ms, statement_timeout=10min");
+    expect(t.out[0]).toBe(
+      "session settings: lock_timeout=2500ms, statement_timeout=10min, idle_in_transaction_session_timeout=1min",
+    );
     expect(t.out[1]).toMatch(/^no pending migrations \(\d+ applied in total\)$/);
     expect(t.err).toEqual([]);
   });
@@ -124,14 +133,14 @@ describe("migrate-deploy main", () => {
     // A startup option stands in for a role or database default (ALTER ROLE ... SET): both are
     // session defaults, and a session-level SET overrides either.
     const url = new URL(DATABASE_URL);
-    url.searchParams.set("options", "-c statement_timeout=1s -c lock_timeout=1h");
+    url.searchParams.set("options", "-c statement_timeout=1s -c lock_timeout=1h -c idle_in_transaction_session_timeout=0");
     const t = io();
     let seen: { lock: string; statement: string } | undefined;
     const migrate = async (client: Client) => {
       seen = await timeouts(client);
     };
     expect(await main([], { DATABASE_URL: url.toString() }, t.io, { migrate })).toBe(EXIT.ok);
-    expect(seen).toEqual({ lock: "3s", statement: "15min" });
+    expect(seen).toEqual({ lock: "3s", statement: "15min", idle: IDLE_IN_TRANSACTION_TIMEOUT });
   });
 
   it("gives up waiting for a table lock after the lock timeout, and retries", async () => {
@@ -165,11 +174,14 @@ describe("migrate-deploy main", () => {
     await holdMigrationLock();
     const t = io();
     const migrate = vi.fn(async () => {});
-    const deps = { migrate, migrationLockWaitMs: 300, migrationLockPollMs: 50, retryDelayMs: 0 };
+    const c = clock();
+    const sleep = vi.fn(c.sleep);
+    const deps = { migrate, ...c, sleep, migrationLockWaitMs: 3_000, migrationLockPollMs: 1_000, retryDelayMs: 0 };
     expect(await main(["--lock-timeout", "100ms"], source, t.io, deps)).toBe(EXIT.failed);
     expect(migrate).not.toHaveBeenCalled();
+    expect(sleep).toHaveBeenCalledTimes(3);
     expect(t.err).toEqual([
-      "error: another migration run holds the migration lock (waited 0s); nothing was applied. Run it again once that run has finished",
+      "error: another migration run holds the migration lock (waited 3s); nothing was applied. Run it again once that run has finished",
     ]);
   });
 
@@ -222,7 +234,7 @@ describe("migrate-deploy main", () => {
     expect(t.err.join("\n")).not.toContain("url_mappings");
   });
 
-  it("releases the migration lock and resets both timeouts before disconnecting, after success or failure", async () => {
+  it("releases the migration lock and resets the timeouts before disconnecting, after success or failure", async () => {
     for (const fail of [false, true]) {
       const statements: string[] = [];
       const migrate = async (client: Client) => {
@@ -236,10 +248,11 @@ describe("migrate-deploy main", () => {
       };
       const t = io();
       expect(await main([], source, t.io, { ...fast, migrate })).toBe(fail ? EXIT.failed : EXIT.ok);
-      expect(statements.slice(-3)).toEqual([
+      expect(statements.slice(-4)).toEqual([
         "SELECT pg_advisory_unlock_all()",
         "RESET lock_timeout",
         "RESET statement_timeout",
+        "RESET idle_in_transaction_session_timeout",
       ]);
     }
   });
@@ -272,12 +285,13 @@ describe("migrate-deploy main", () => {
 });
 
 describe("resetSession", () => {
-  it("releases every advisory lock the session holds and resets both timeouts to the session defaults", async () => {
+  it("releases every advisory lock the session holds and resets the timeouts to the session defaults", async () => {
     const client = await connect();
     const observer = await connect();
     const defaults = await timeouts(observer);
     await client.query("SET lock_timeout = '7s'");
     await client.query("SET statement_timeout = '7min'");
+    await client.query("SET idle_in_transaction_session_timeout = '7h'");
     await client.query("SELECT pg_advisory_lock($1::bigint)", [MIGRATION_LOCK_KEY]);
     const pid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0].pid;
     const advisoryLocks = async () =>
@@ -288,7 +302,7 @@ describe("resetSession", () => {
         )
       ).rows[0].n;
     expect(await advisoryLocks()).toBe(1);
-    expect(await timeouts(client)).toEqual({ lock: "7s", statement: "7min" });
+    expect(await timeouts(client)).toEqual({ lock: "7s", statement: "7min", idle: "7h" });
 
     await resetSession(client);
 

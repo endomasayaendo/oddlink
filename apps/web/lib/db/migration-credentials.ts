@@ -129,6 +129,11 @@ const COMMANDS_WITHOUT_DATABASE = new Set(["generate", "check", "up", "drop", "e
  * The `dbCredentials` for drizzle.config.ts, given drizzle-kit's `process.argv` (node, the drizzle-kit
  * binary, then the command). Any other command, or a command not in the first position, gets
  * `migrationCredentials`, so an unknown case is still checked.
+ *
+ * Only argv[2] is looked at, on purpose: anything else (options before the command, a launcher that
+ * adds its own arguments, a future drizzle-kit that parses differently) fails safe, because the
+ * credentials are then checked as for `migrate`. The cost of a miss is a refused remote URL without a
+ * CA, never an unchecked connection.
  */
 export function drizzleKitCredentials(argv: readonly string[], source: EnvSource): MigrationCredentials {
   const command = argv[2];
