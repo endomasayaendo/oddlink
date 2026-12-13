@@ -4,17 +4,23 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { assertTestDatabaseName } from "../utils/test-database";
 
 // Runs the app's own database code as a member of oddlink_app, as the app does in production through
-// its login role (README, "Database connection"), so a missing GRANT or policy fails here rather
-// than as a 503 in production. tests/db/row-level-security.test.ts checks the exact privileges.
+// its login role (README, "Database connection"): issuing, redirects, the preview, analytics, the
+// rate limit and the operator commands' link control and rebuild. A GRANT or policy that one of
+// these paths needs and lacks fails here rather than as a 503 in production; code paths not run
+// here are not covered. What keeps a new table's privileges and policy decided is
+// tests/db/row-level-security.test.ts, which checks the exact privileges of every table.
 //
 // The app's pool is created from DATABASE_URL when lib/db is first imported, so this file imports
 // no app module statically: it creates a throwaway member role, points DATABASE_URL at it with the
 // startup option `role` (the session starts as the test superuser and switches to the member at
 // once, like SET ROLE, dropping the superuser's rights), and only then imports the app code. The
 // first test checks that the pool really runs as that role. Fixtures and checks use their own
-// connection as the owner.
+// connection as the owner. The member is created together with its grants, in one transaction, and
+// dropped in afterAll; members left behind by a run that was killed are dropped at the start of
+// the next run once they hold nothing (their database was dropped), never oddlink_app itself.
 
-const memberName = `oddlink_app_test_${randomBytes(6).toString("hex")}`;
+const MEMBER_PREFIX = "oddlink_app_test_";
+const memberName = `${MEMBER_PREFIX}${randomBytes(6).toString("hex")}`;
 const ownerUrl = process.env.DATABASE_URL!;
 
 function asMember(url: string): string {
@@ -45,15 +51,36 @@ async function ownerCount(query: string, params: unknown[] = []): Promise<number
   return rows[0].n;
 }
 
+/**
+ * Best effort: drops members of a killed run whose database is gone. A member still in use (by a run
+ * against another test database of the same cluster) holds its grants there, so DROP ROLE refuses
+ * it (2BP01) and it is left alone; the name pattern never matches oddlink_app.
+ */
+async function dropStaleMembers() {
+  const { rows } = await owner.query<{ name: string }>(
+    "SELECT rolname AS name FROM pg_roles WHERE rolname ~ $1 ORDER BY rolname",
+    [`^${MEMBER_PREFIX}[0-9a-f]{12}$`],
+  );
+  for (const { name } of rows) {
+    await owner.query(`DROP ROLE "${name}"`).catch((error: unknown) => {
+      const code = (error as { code?: string }).code;
+      if (code !== "2BP01" && code !== "42704") throw error;
+    });
+  }
+}
+
 beforeAll(async () => {
   await owner.connect();
   const { rows } = await owner.query<{ name: string }>("SELECT current_database() AS name");
   assertTestDatabaseName(rows[0].name);
+  await dropStaleMembers();
+  await owner.query("BEGIN");
   await owner.query(`CREATE ROLE "${memberName}" NOLOGIN IN ROLE oddlink_app`);
   // The test clock (tests/utils/test-clock.ts) sits first on the search path; without these the
   // member would skip it and use the real clock while the fixtures use the test one.
   await owner.query(`GRANT USAGE ON SCHEMA test_clock TO "${memberName}"`);
   await owner.query(`GRANT SELECT ON test_clock.state TO "${memberName}"`);
+  await owner.query("COMMIT");
   vi.stubEnv("DATABASE_URL", asMember(ownerUrl));
   app = await loadApp();
 });
@@ -66,8 +93,10 @@ afterAll(async () => {
       delete (globalThis as { pool?: unknown }).pool;
     }
     await owner.query("TRUNCATE url_mappings, access_log, daily_access_counts, rate_limits RESTART IDENTITY CASCADE");
+    await owner.query("BEGIN");
     await owner.query(`DROP OWNED BY "${memberName}"`);
     await owner.query(`DROP ROLE "${memberName}"`);
+    await owner.query("COMMIT");
   } finally {
     await owner.end();
   }
