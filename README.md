@@ -84,6 +84,8 @@ pnpm dev                                 # http://localhost:3000
 
 If the port is taken, or `pnpm db:up` complains that the name `oddlink-db` is in use, another checkout's database container is probably already running on `localhost:5432`; `pnpm bootstrap` simply reuses it.
 
+Postgres is published on `127.0.0.1:5432` only, so other machines on your network cannot reach it (it runs as a superuser with the default password from `.env.example`). The default `localhost` URLs still work when `localhost` resolves to both `::1` and `127.0.0.1`: Node tries each address, so it reaches `127.0.0.1` even if `::1` comes first. A container created before this setting (when the port was published on every interface) keeps its old port binding: changing `ports` does not recreate it, and `pnpm bootstrap` reuses an existing container as it is (it warns if the old binding is still there). Run `pnpm db:down && pnpm db:up` once to recreate it (the data volume is kept; other checkouts and worktrees lose Postgres until it is back up). The container is shared by every checkout and worktree, and `pnpm db:up` from one still on an older `main` would recreate it with the old all-interfaces binding, so move every checkout to a commit that includes this change.
+
 ---
 
 ## Routes
@@ -210,7 +212,7 @@ Run from the repository root; Turborepo runs each task in every package that def
 | `pnpm dev` / `build` / `start` | Next.js dev server / production build / production server |
 | `pnpm lint` / `typecheck` | Lint (fails on warnings; covers every package and `scripts/`) / type check |
 | `pnpm test` | Run tests (needs `db:up`; creates `oddlink_test` automatically) |
-| `pnpm test:scripts` | Test `scripts/stop.mjs` (also run by `pnpm verify` and CI). The Docker tests use their own throwaway container, never `oddlink-db`, and are skipped if Docker is not running |
+| `pnpm test:scripts` | Test `scripts/stop.mjs` and the pure helpers in `scripts/lib.mjs`, and check that `apps/web/docker-compose.yml` publishes Postgres on `127.0.0.1` only (also run by `pnpm verify` and CI). The Docker tests use their own throwaway container, never `oddlink-db`, and are skipped if Docker is not running |
 | `pnpm db:up` / `db:down` | Create and start Postgres / remove the container (the data volume is kept) |
 | `pnpm db:generate` | Generate a migration after changing `apps/web/lib/db/schema.ts` |
 | `pnpm db:migrate` | Apply migrations |
@@ -229,7 +231,7 @@ pnpm --filter web link:delete <code>          # irreversible: asks you to type t
 pnpm --filter web link:delete --yes <code>    # skip the prompt (required when not in a terminal)
 ```
 
-`<code>` is a short code (`golden-clock-whispers`) or a pasted short link (`http://localhost:3000/golden-clock-whispers`, its `+` preview link, or its `/analytics/…` or `/preview/…` page); any other path is rejected, and the host is not checked, so a pasted production link still acts on whichever database `DATABASE_URL` points to. Delete keeps the row as a tombstone so the phrase is never issued again, clears its URL and count, and removes its access logs; it cannot be undone. Without a terminal and without `--yes`, delete refuses.
+`<code>` is a short code (`golden-clock-whispers`) or a pasted short link (`http://localhost:3000/golden-clock-whispers`, its `+` preview link, or its `/analytics/…` or `/preview/…` page); any other path is rejected, and the host is not checked, so a pasted production link still acts on whichever database `DATABASE_URL` points to. Delete keeps the row as a tombstone so the phrase is never issued again, clears its URL and count, and removes its access logs; it cannot be undone. The link stops redirecting as soon as the tombstone is written; its logs are removed afterwards, in batches, without holding up redirects to it or to other links. If the command fails with a database error, the link may already be deleted (the error says so); run the same delete again to remove the remaining logs (it prints `deleted:` when it removed any, `already deleted:` when there were none left). Two deletes of the same link at the same time take turns removing its logs, and each finishes only once none is left; one that waits longer than a few seconds for the other fails with a database error and can be run again. Without a terminal and without `--yes`, delete refuses.
 
 Each run prints one line (`disabled: <code>`, `already disabled: <code>`, `not found: <code>`, …) and never the destination URL or connection details. Exit codes: `0` done or already in that state, `1` not found / deleted / not allowed / confirmation mismatch / database error, `2` usage error (including a refused delete or a missing `DATABASE_URL`). `pnpm --filter` reports every failure as `1`; a script that needs the exact code can run `pnpm -C apps/web link:disable <code>` instead.
 
@@ -253,6 +255,7 @@ Create the Vercel project with **Root Directory** set to `apps/web`; Vercel inst
 
 - **Node.js version:** `apps/web/package.json` pins `"engines": { "node": "26.x" }`, the same major as `.nvmrc` and CI. Vercel's `engines.node` overrides the project's **Node.js Version** setting (Settings → Build and Deployment), but set that to **26.x** too so the two never disagree. Keep a single `N.x` major: an open range such as `>=26` lets Vercel move to a newer major on its own. To change the major, update `.nvmrc`, `apps/web` `engines` and `@types/node` together, and keep the root `engines` range admitting it; `apps/web/tests/node-version.test.ts` fails if they disagree.
 - **Environment variables:** see [Environment Variables](#environment-variables); set the production ones for Preview as well as Production.
+- **Supabase Data API:** turn it off in the Supabase dashboard. The app connects to Postgres directly and never uses it; Row Level Security on every table is a second layer, not a reason to leave it on (see [Database connection](#database-connection)).
 
 ---
 
@@ -307,3 +310,9 @@ ALTER ROLE <app_role> SET statement_timeout = '5s';
 ```
 
 `<app_role>` is the Postgres role the app connects as (with the shared pooler, the user `postgres.<project-ref>` is the role `postgres`). Postgres applies a role setting when a server session starts, so it does not depend on the pooler; server connections the pooler already holds keep the old value until they are replaced. The setting affects every session of that role, including `pnpm db:migrate` and the dashboard's SQL editor when they use the same role, so a dedicated role for the app is preferable to changing `postgres`. Check it with `SELECT rolname, rolconfig FROM pg_roles WHERE rolname = '<app_role>';` (`SHOW statement_timeout` in an existing session does not reflect it).
+
+**Row Level Security.** Every table has Row Level Security enabled and no policies, so a role that does not bypass RLS, such as Supabase's `anon` and `authenticated` roles behind the Data API (PostgREST), can neither read nor change any row. The app is not affected: it connects as the role that owns the tables (`postgres` locally and on Supabase), and a table's owner bypasses RLS. For that reason RLS is never `FORCE`d, and a dedicated app role (see above) must own the tables or have `BYPASSRLS`, or the app can read and write nothing. A new table must call `.enableRLS()` in `apps/web/lib/db/schema.ts`, so that `pnpm db:generate` emits `ENABLE ROW LEVEL SECURITY` in its migration; `apps/web/tests/db/row-level-security.test.ts` fails if any table in `public` has RLS off. A table created by hand-written SQL needs its own `ALTER TABLE … ENABLE ROW LEVEL SECURITY`.
+
+Supabase's security advisor will report the INFO lint `rls_enabled_no_policy` for every table. That is expected: no policies is the point, so do not add policies to silence it. RLS and the test cover tables only: a view in `public` would be exposed through the Data API, because a view runs with its owner's rights by default; create any future view `WITH (security_invoker = true)` so it applies the caller's RLS, or keep it out of `public`.
+
+RLS is the second layer, not a substitute: the app never uses the Data API, so turn it off as well in the Supabase dashboard's Data API settings (a project setting, not something a migration can do).

@@ -43,6 +43,13 @@
       "when": 1794830784162,
       "tag": "0005_access_log_composite_index",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797047510307,
+      "tag": "0006_enable_rls",
+      "breakpoints": true
     }
   ]
 }

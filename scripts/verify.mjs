@@ -2,7 +2,7 @@
 // It needs Postgres for the tests but never starts anything itself; use `pnpm bootstrap` for that.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { canConnect, capture, die, info, ok, pnpm, readWebEnv, ROOT, step } from "./lib.mjs";
+import { canConnect, capture, die, info, ok, pnpm, readWebEnv, ROOT, step, warnIfDbOnAllInterfaces } from "./lib.mjs";
 
 if (process.argv.length > 2) {
   die(`Unknown argument: ${process.argv.slice(2).join(" ")}`, "Usage: pnpm verify");
@@ -29,6 +29,8 @@ try {
 if (!(await canConnect(host, port))) {
   die(`Postgres is not reachable at ${host}:${port}.`, NO_DB_HINT);
 }
+// Only a warning: verify never changes the container. Silent without Docker or `oddlink-db`.
+warnIfDbOnAllInterfaces();
 
 // `drizzle-kit generate` writes a new migration when schema.ts has changes no migration covers.
 // Comparing git status before and after (rather than requiring a clean tree) still lets a migration

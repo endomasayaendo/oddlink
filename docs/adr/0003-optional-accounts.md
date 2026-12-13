@@ -109,7 +109,7 @@ Runner-up: **Supabase Auth (B).** Switch if we want email login soon and prefer 
 
 ## Data model
 
-Better Auth's tables (`user`, `session`, `account`, `verification`) are generated into `lib/db/schema.ts` and migrated with drizzle-kit like everything else. Then, per ADR 0002 Phase 2:
+Better Auth's tables (`user`, `session`, `account`, `verification`) are generated into `lib/db/schema.ts` and migrated with drizzle-kit like everything else. Like every table, each calls `.enableRLS()` (no policies; the app connects as the owner), which `tests/db/row-level-security.test.ts` enforces (#105). Better Auth's CLI schema generator does not emit `.enableRLS()`, so re-add it to each of these tables after every regenerate; the RLS test fails if one is missed. Then, per ADR 0002 Phase 2:
 
 - `url_mappings.owner_id`: nullable FK to `user.id`, `ON DELETE RESTRICT`, with a partial index on non-null values. `NULL` means anonymous. **Never `CASCADE`**: a cascade would hard-delete link rows and free their phrases (ADR 0002, M3).
 - Personal data kept: provider name and provider user id, email (used for account identity only; no marketing), session rows (token, expiry; IP and user agent left empty if configurable, Unverified). Not kept, if configurable: display name, avatar, OAuth access/refresh tokens. We never call provider APIs after login, so we do not need tokens.
@@ -118,6 +118,8 @@ Better Auth's tables (`user`, `session`, `account`, `verification`) are generate
 1. Tombstone every owned link (`deleted_by = 'owner'`, logs removed per ADR 0002).
 2. Set `owner_id = NULL` on those tombstones.
 3. Delete the user, sessions and accounts.
+
+Note (2026-12-12, #176): `deleteLink` now commits in pieces (the tombstone, then the logs in batches, each in its own transaction), so it cannot run inside this transaction. Account deletion will need to tombstone and clear `owner_id` in the transaction, then remove the logs after it commits the way `deleteLink` does, and be safe to rerun if that later step fails.
 
 Alternative considered and rejected by the PO: keep owned links working and turn them anonymous instead. Shared links keep redirecting, but nobody but the operator can stop them afterwards, which is the opposite of what the user asked for when they deleted their account.
 
