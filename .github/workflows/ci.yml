@@ -69,3 +69,85 @@ jobs:
       - run: pnpm test
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/oddlink_test
+
+  # Production deploy: migrate the production database, then ask Vercel to deploy. Vercel's own Git
+  # deploys are off for main (apps/web/vercel.json), so new code never serves before its schema
+  # exists. Runs only for a push to main that passed `check`, and only once the repository variable
+  # AUTO_DEPLOY is "true" (see the README's "Migrations on deploy"); until then it is skipped.
+  deploy:
+    name: deploy
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AUTO_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Holds DATABASE_URL, DATABASE_CA_CERT and VERCEL_DEPLOY_HOOK_URL. Restrict it to the main branch
+    # in the repository settings, so a workflow changed on another branch cannot read them.
+    environment: production
+    # One production migration at a time, never cancelled halfway. A newer run waits; GitHub drops
+    # an older run still waiting in favour of the newest, which applies every pending migration.
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      # Deploy hooks deploy the branch's latest commit, not this one. If main has moved on, the run
+      # for the newer commit migrates and deploys instead, and this one stops here.
+      - name: Check that this commit is still the tip of main
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tip="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::main is now at $tip; the run for that commit migrates and deploys it. Skipping."
+          fi
+      - if: steps.tip.outputs.current == 'true'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: steps.tip.outputs.current == 'true'
+        uses: pnpm/action-setup@v6
+      - if: steps.tip.outputs.current == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - if: steps.tip.outputs.current == 'true'
+        run: pnpm install --frozen-lockfile
+      # Before the new code is live, so every migration must work with the code already deployed
+      # (README: "Migrations on deploy"). All pending migrations run in one transaction; a lock wait
+      # longer than --lock-timeout ends the attempt with nothing applied, and the command retries.
+      - name: Migrate the production database
+        if: steps.tip.outputs.current == 'true'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_CA_CERT: ${{ secrets.DATABASE_CA_CERT }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::DATABASE_URL is not set in the production environment."
+            exit 1
+          fi
+          pnpm --filter web db:migrate:deploy --lock-timeout 3s
+      - name: Deploy to Vercel production
+        if: steps.tip.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$VERCEL_DEPLOY_HOOK_URL" ]; then
+            echo "::error::VERCEL_DEPLOY_HOOK_URL is not set in the production environment."
+            exit 1
+          fi
+          # Checked again: a commit pushed while migrating would otherwise be deployed before its
+          # own run has migrated.
+          tip="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "::notice::main moved to $tip while migrating; the run for that commit deploys it. Skipping."
+            exit 0
+          fi
+          # The URL is the credential: never echo it. Print only Vercel's job state.
+          curl -fsS -X POST "$VERCEL_DEPLOY_HOOK_URL" | jq -r '"Vercel deploy job: \(.job.state // "unknown")"'
