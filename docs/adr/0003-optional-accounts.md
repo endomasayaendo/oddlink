@@ -109,7 +109,11 @@ Runner-up: **Supabase Auth (B).** Switch if we want email login soon and prefer 
 
 ## Data model
 
-Better Auth's tables (`user`, `session`, `account`, `verification`) are generated into `lib/db/schema.ts` and migrated with drizzle-kit like everything else. Like every table, each calls `.enableRLS()` (no policies; the app connects as the owner), which `tests/db/row-level-security.test.ts` enforces (#105). Better Auth's CLI schema generator does not emit `.enableRLS()`, so re-add it to each of these tables after every regenerate; the RLS test fails if one is missed. Then, per ADR 0002 Phase 2:
+Better Auth's tables (`user`, `session`, `account`, `verification`) are generated into `lib/db/schema.ts` and migrated with drizzle-kit like everything else. Like every table, each calls `.enableRLS()` (no policies; the app connects as the owner), which `tests/db/row-level-security.test.ts` enforces (#105). Better Auth's CLI schema generator does not emit `.enableRLS()`, so re-add it to each of these tables after every regenerate; the RLS test fails if one is missed.
+
+Note (2026-12-13, ADR 0006): the app no longer connects as the owner but as a member of `oddlink_app`, and tables have policies for that role. Each of Better Auth's tables therefore also needs its `oddlink_app` policy in `schema.ts` (re-added after every regenerate, like `.enableRLS()`), the `GRANT`s the app needs on it in its migration, and its entry in the RLS test's list, which fails until all are there. Account deletion's tombstoning runs `link-control.ts` as that role, which the grants of `0008_app_role` already allow.
+
+Then, per ADR 0002 Phase 2:
 
 - `url_mappings.owner_id`: nullable FK to `user.id`, `ON DELETE RESTRICT`, with a partial index on non-null values. `NULL` means anonymous. **Never `CASCADE`**: a cascade would hard-delete link rows and free their phrases (ADR 0002, M3).
 - Personal data kept: provider name and provider user id, email (used for account identity only; no marketing), session rows (token, expiry; IP and user agent left empty if configurable, Unverified). Not kept, if configurable: display name, avatar, OAuth access/refresh tokens. We never call provider APIs after login, so we do not need tokens.
