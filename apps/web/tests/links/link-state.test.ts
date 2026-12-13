@@ -109,8 +109,10 @@ describe("url_mappings CHECK constraints", () => {
   it("refuses to DELETE a link that still has access_log rows", async () => {
     const [link] = await db.insert(urlMappings).values({ shortCode: "logged", originalUrl: "https://e.com" }).returning();
     await db.insert(accessLog).values({ urlMappingId: link.id });
+    // ON DELETE RESTRICT fails with 23503 (foreign_key_violation) up to Postgres 17; Postgres 18
+    // reports it as 23001 (restrict_violation) instead. Accept both so the test survives the upgrade.
     await expect(db.execute(sql`DELETE FROM url_mappings WHERE id = ${link.id}`)).rejects.toMatchObject({
-      cause: { code: "23503" },
+      cause: { code: expect.toBeOneOf(["23503", "23001"]) },
     });
   });
 });

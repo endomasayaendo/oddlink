@@ -162,7 +162,8 @@ describe("rebuildDailyAccessCounts", () => {
     const link = await insertLink("tombstone-code");
     await insertLink("live-code");
     await resolveShortCode("live-code");
-    // Left behind by hand: deleteLink itself never leaves daily rows or logs.
+    // As a deleteLink interrupted after its tombstone leaves them, until it is run again.
+    await db.insert(accessLog).values({ urlMappingId: link.id, accessedAt: OLD_ACCESS });
     await db.insert(dailyAccessCounts).values({ urlMappingId: link.id, day: "2026-01-01", count: 2 });
     await db.execute(sql`
       UPDATE url_mappings SET original_url = NULL, access_count = 0, deleted_at = now(), deleted_by = 'operator'
@@ -170,8 +171,11 @@ describe("rebuildDailyAccessCounts", () => {
     `);
 
     expect(await rebuildDailyAccessCounts()).toEqual(rebuilt(1, 1, 1));
-    await expectDailyCountsMatchLogs();
     expect((await dailyRows()).map((row) => row.url_mapping_id)).not.toContain(String(link.id));
+    // The tombstone's leftover log is not counted; deleteLink run again removes it.
+    expect(await db.$count(accessLog)).toBe(2);
+    expect(await deleteLink("tombstone-code", { actor: "operator" })).toEqual({ ok: true, changed: true });
+    await expectDailyCountsMatchLogs();
   });
 
   it("pages through every link, skipping the ones without rows", async () => {
@@ -356,7 +360,7 @@ describe("rebuildDailyAccessCounts", () => {
 
   /*
    * Concurrency. These tests rely on: a trigger that sleeps in one kind of DELETE making a step of
-   * the rebuild (or deleteLink) slow, while the transaction holds its row lock; pg_stat_activity
+   * the rebuild (or deleteLink) slow, while its transaction holds its locks; pg_stat_activity
    * showing the backend running that statement (found by the statement's text) and who is blocked
    * by whom; and the sleeps being shorter than the lock and statement timeouts involved (1 s lock
    * timeout and 1.5 s statement timeout in the rebuild's recent step, 5 s in deleteLink). Redirects
@@ -380,19 +384,22 @@ describe("rebuildDailyAccessCounts", () => {
       await db.execute(sql`DROP FUNCTION IF EXISTS slow_delete()`);
     });
 
-    // The statements as pg_stat_activity shows them (drizzle sends $n placeholders).
+    // Pieces of the statements as pg_stat_activity shows them (drizzle sends $n placeholders), each
+    // found in one statement only: the rebuild's two steps, and deleteLink's log batch and daily-count
+    // removal.
     const HISTORY_DELETE = "DELETE FROM daily_access_counts WHERE url_mapping_id = $1 AND day < ";
     const RECENT_DELETE = "DELETE FROM daily_access_counts WHERE url_mapping_id = $1 AND day >= ";
-    const LOG_DELETE = "DELETE FROM access_log WHERE url_mapping_id = $1";
+    const LOG_DELETE = "SELECT id FROM access_log WHERE url_mapping_id = $1 LIMIT ";
+    const DAILY_DELETE = "DELETE FROM daily_access_counts WHERE url_mapping_id = $1 RETURNING 1";
 
-    /** Makes each DELETE on `table` whose statement starts with `prefix` sleep for `seconds`. */
-    async function slowDeletes(table: "daily_access_counts" | "access_log", prefix: string, seconds: number) {
-      const literal = `'${prefix.replaceAll("'", "''")}'`;
+    /** Makes each DELETE on `table` whose statement contains `fragment` sleep for `seconds`. */
+    async function slowDeletes(table: "daily_access_counts" | "access_log", fragment: string, seconds: number) {
+      const literal = `'${fragment.replaceAll("'", "''")}'`;
       await db.execute(
         sql.raw(`
           CREATE OR REPLACE FUNCTION slow_delete() RETURNS trigger LANGUAGE plpgsql AS $$
           BEGIN
-            IF starts_with(ltrim(current_query()), ${literal}) THEN PERFORM pg_sleep(${Number(seconds)}); END IF;
+            IF strpos(current_query(), ${literal}) > 0 THEN PERFORM pg_sleep(${Number(seconds)}); END IF;
             RETURN NULL;
           END $$
         `),
@@ -547,12 +554,41 @@ describe("rebuildDailyAccessCounts", () => {
       expect(await totalClicks()).toBe(101);
     });
 
-    // Each case finishes (no deadlock, 40P01) and leaves the deleted link no daily rows.
+    // Each case finishes (no deadlock, 40P01, and nothing skipped) and leaves the deleted link no
+    // daily rows and no logs.
     it.each([
-      { name: "deleteLink holds the row when the rebuild reaches it", slow: ["access_log", LOG_DELETE, 0.5], first: "delete" },
-      { name: "deleteLink comes during the history step", slow: ["daily_access_counts", HISTORY_DELETE, 0.8], first: "rebuild" },
-      { name: "deleteLink comes during the recent step", slow: ["daily_access_counts", RECENT_DELETE, 0.8], first: "rebuild" },
-    ] as const)("$name", async ({ slow, first }) => {
+      {
+        // No row lock is held while the logs are removed: the rebuild finds the tombstone at once and
+        // removes its daily rows itself, while the log removal still runs.
+        name: "the rebuild reaches the link while deleteLink removes its logs",
+        slow: ["access_log", LOG_DELETE, 1],
+        first: "delete",
+        waits: "nobody",
+      },
+      {
+        // deleteLink holds the row FOR UPDATE while it removes the daily counts; the rebuild waits
+        // (within its 1-second lock timeout), then finds the tombstone.
+        name: "the rebuild reaches the link while deleteLink removes its daily counts",
+        slow: ["daily_access_counts", DAILY_DELETE, 0.5],
+        first: "delete",
+        waits: "rebuild",
+      },
+      {
+        // The tombstone waits for the history step's FOR KEY SHARE; the rows that step commits are
+        // removed by deleteLink's later daily-count removal, or by the recent step finding the
+        // tombstone.
+        name: "deleteLink comes during the history step",
+        slow: ["daily_access_counts", HISTORY_DELETE, 0.8],
+        first: "rebuild",
+        waits: "delete",
+      },
+      {
+        name: "deleteLink comes during the recent step",
+        slow: ["daily_access_counts", RECENT_DELETE, 0.8],
+        first: "rebuild",
+        waits: "delete",
+      },
+    ] as const)("$name", async ({ slow, first, waits }) => {
       const gone = await insertLink("gone-code");
       const kept = await insertLink("kept-code");
       await db.insert(accessLog).values({ urlMappingId: gone.id, accessedAt: OLD_ACCESS });
@@ -565,9 +601,15 @@ describe("rebuildDailyAccessCounts", () => {
       let rebuild: Promise<RebuildResult>;
       if (first === "delete") {
         deleted = started(deleting());
-        const deletePid = await pidRunning(LOG_DELETE);
+        const deletePid = await pidRunning(slow[1]);
         rebuild = started(rebuildDailyAccessCounts());
-        await waitForLockWait(deletePid);
+        if (waits === "rebuild") {
+          await waitForLockWait(deletePid);
+        } else {
+          // The rebuild is done while the delete is still in its slowed log removal.
+          expect((await rebuild).skipped).toEqual([]);
+          expect(await isRunning(deletePid, slow[1])).toBe(true);
+        }
       } else {
         rebuild = started(rebuildDailyAccessCounts());
         const rebuildPid = await pidRunning(slow[1]);
@@ -637,24 +679,24 @@ async function waitForLockWait(blockerPid: number) {
   throw new Error("no backend started waiting for the lock");
 }
 
-/** Waits until another backend is running a statement that starts with `prefix`, and returns its pid. */
-async function pidRunning(prefix: string): Promise<number> {
+/** Waits until another backend is running a statement that contains `fragment`, and returns its pid. */
+async function pidRunning(fragment: string): Promise<number> {
   for (let i = 0; i < POLLS; i++) {
     const { rows } = await db.execute<{ pid: number }>(sql`
       SELECT pid FROM pg_stat_activity
-      WHERE pid <> pg_backend_pid() AND state = 'active' AND starts_with(ltrim(query), ${prefix})
+      WHERE pid <> pg_backend_pid() AND state = 'active' AND strpos(query, ${fragment}) > 0
     `);
     if (rows[0]) return rows[0].pid;
     await sleep(10);
   }
-  throw new Error(`no backend started running ${prefix}`);
+  throw new Error(`no backend started running ${fragment}`);
 }
 
-/** Whether backend `pid` is still running a statement that starts with `prefix`. */
-async function isRunning(pid: number, prefix: string): Promise<boolean> {
+/** Whether backend `pid` is still running a statement that contains `fragment`. */
+async function isRunning(pid: number, fragment: string): Promise<boolean> {
   const { rows } = await db.execute<{ running: boolean }>(sql`
     SELECT EXISTS (
-      SELECT 1 FROM pg_stat_activity WHERE pid = ${pid}::int AND state = 'active' AND starts_with(ltrim(query), ${prefix})
+      SELECT 1 FROM pg_stat_activity WHERE pid = ${pid}::int AND state = 'active' AND strpos(query, ${fragment}) > 0
     ) AS running
   `);
   return rows[0].running;

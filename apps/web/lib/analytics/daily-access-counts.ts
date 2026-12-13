@@ -89,7 +89,8 @@ const SKIPPED = new Set([...RETRIED, "57014"]);
  * analytics page may show the link's older days rebuilt and its recent days not yet.
  *
  * A tombstone (deleted link) found by either step gets all its daily rows deleted and is not
- * rebuilt; deleteLink removes them itself too, so tombstones keep none.
+ * rebuilt, even if some of its logs are still there; deleteLink removes them itself too, after the
+ * tombstone has committed (and again when it is rerun on the tombstone), so tombstones keep none.
  *
  * No deadlock with the other writers of daily rows (redirects, deleteLink): each of them, and each
  * step here, locks the link's url_mappings row before it touches that link's daily rows, and the

@@ -1,5 +1,5 @@
 {
-  "id": "249d6817-bb65-4e69-afcc-996d03e7ee4c",
+  "id": "9c9aa6ac-de18-4d97-bf0a-ca70400bfb58",
   "prevId": "22b82c00-3a13-49f4-8d50-513eb0798fd7",
   "version": "7",
   "dialect": "postgresql",
@@ -70,7 +70,7 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
-      "isRLSEnabled": false
+      "isRLSEnabled": true
     },
     "public.adjectives": {
       "name": "adjectives",
@@ -129,7 +129,7 @@
           "value": "char_length(\"adjectives\".\"word\") <= 49"
         }
       },
-      "isRLSEnabled": false
+      "isRLSEnabled": true
     },
     "public.adverbs": {
       "name": "adverbs",
@@ -186,64 +186,6 @@
         "adverbs_word_length_check": {
           "name": "adverbs_word_length_check",
           "value": "char_length(\"adverbs\".\"word\") <= 49"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.daily_access_counts": {
-      "name": "daily_access_counts",
-      "schema": "",
-      "columns": {
-        "url_mapping_id": {
-          "name": "url_mapping_id",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "day": {
-          "name": "day",
-          "type": "date",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "count": {
-          "name": "count",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "daily_access_counts_url_mapping_id_url_mappings_id_fk": {
-          "name": "daily_access_counts_url_mapping_id_url_mappings_id_fk",
-          "tableFrom": "daily_access_counts",
-          "tableTo": "url_mappings",
-          "columnsFrom": [
-            "url_mapping_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "daily_access_counts_url_mapping_id_day_pk": {
-          "name": "daily_access_counts_url_mapping_id_day_pk",
-          "columns": [
-            "url_mapping_id",
-            "day"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "daily_access_counts_count_positive": {
-          "name": "daily_access_counts_count_positive",
-          "value": "\"daily_access_counts\".\"count\" > 0"
         }
       },
       "isRLSEnabled": true
@@ -305,7 +247,7 @@
           "value": "char_length(\"nouns\".\"word\") <= 49"
         }
       },
-      "isRLSEnabled": false
+      "isRLSEnabled": true
     },
     "public.rate_limits": {
       "name": "rate_limits",
@@ -366,7 +308,7 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
-      "isRLSEnabled": false
+      "isRLSEnabled": true
     },
     "public.url_mappings": {
       "name": "url_mappings",
@@ -472,7 +414,7 @@
           "value": "\"url_mappings\".\"deleted_at\" IS NULL OR \"url_mappings\".\"original_url\" IS NULL"
         }
       },
-      "isRLSEnabled": false
+      "isRLSEnabled": true
     },
     "public.verbs": {
       "name": "verbs",
@@ -531,7 +473,7 @@
           "value": "char_length(\"verbs\".\"word\") <= 49"
         }
       },
-      "isRLSEnabled": false
+      "isRLSEnabled": true
     }
   },
   "enums": {
