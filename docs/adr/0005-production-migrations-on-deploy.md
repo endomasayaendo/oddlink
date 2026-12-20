@@ -67,6 +67,8 @@ Switch to (a) if API deployments turn out to be blocked by `git.deploymentEnable
 - Setup steps (Supabase URL, migrating by hand before creating the Vercel project, Vercel token and ids, GitHub Environment, protecting `main`, `AUTO_DEPLOY`, checking the first deploy) are in the README under "Migrations on deploy".
 - `drizzle.config.ts` skips its credential checks for drizzle-kit commands that never connect (`generate`, `check`, `up`, `drop`, `export`), so `pnpm db:generate` works whatever `DATABASE_URL` a `.env` holds.
 
+Note (2026-12-20, [ADR 0006](0006-app-database-role.md)): the app no longer connects as the owner of the tables but as a login that is a member of `oddlink_app` (migration `0008_app_role`), created by the operator. Migrations, by the job or by hand, and so the job's `DATABASE_URL` secret, keep using the owner (`postgres` on Supabase), since they create and alter tables and grant `oddlink_app` its privileges and policies. The app's role-level 5-second `statement_timeout` is set on its login, which migrations never use; the job's session `SET`s still override any default on the owner.
+
 ## Open questions / risks
 
 - Whether `git.deploymentEnabled.main = false` affects deployments created through the API (above); the first deploy is checked by hand before anything relies on it.

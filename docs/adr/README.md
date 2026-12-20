@@ -48,3 +48,4 @@ The goal is to make it possible to trace later not only "what was chosen" but al
 | [0003](0003-optional-accounts.md) | Optional accounts and link ownership | Accepted |
 | [0004](0004-rate-limiting.md) | Rate limiting for link issuance | Accepted |
 | [0005](0005-production-migrations-on-deploy.md) | Production migrations on deploy | Accepted |
+| [0006](0006-app-database-role.md) | A dedicated database role for the app, with its grants and RLS policies in migrations | Accepted |
