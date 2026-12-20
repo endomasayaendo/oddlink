@@ -1,5 +1,5 @@
-import { X509Certificate } from "node:crypto";
 import { z } from "zod";
+import { parseCaCert } from "@/lib/db/ca-cert";
 import { databaseHost, isLocalDatabaseHost, isLocalHost, tlsQueryParams } from "@/lib/db/connection-url";
 
 // Server-only: this reads `process.env` and the parsed result includes DATABASE_URL (a secret).
@@ -131,46 +131,18 @@ const databaseUrlValue = z
     }
   });
 
-const PEM_BLOCK = /-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----/g;
-
 /**
  * Accepts PEM text (real newlines, or literal "\n" for single-line settings) or the PEM base64
- * encoded as a whole. Returns the certificates as plain PEM. Messages never include the value.
+ * encoded as a whole (see `parseCaCert`). Returns the certificates as plain PEM. Messages never
+ * include the value.
  */
 const caCertValue = z.string().transform((raw, ctx) => {
-  let pem = raw.trim();
-  if (!pem.includes("-----BEGIN")) {
-    const compact = pem.replace(/\s+/g, "");
-    pem = /^[A-Za-z0-9+/]+={0,2}$/.test(compact)
-      ? Buffer.from(compact, "base64").toString("utf8")
-      : "";
-  }
-  pem = pem.replace(/\\r\\n|\\n/g, "\n").replace(/\r\n/g, "\n");
-  if (/PRIVATE KEY-----/.test(pem)) {
-    ctx.addIssue({ code: "custom", message: "must not contain a private key" });
+  const result = parseCaCert(raw);
+  if (!result.ok) {
+    ctx.addIssue({ code: "custom", message: result.message });
     return z.NEVER;
   }
-  const blocks = [...pem.matchAll(PEM_BLOCK)];
-  if (blocks.length === 0) {
-    ctx.addIssue({
-      code: "custom",
-      message: "must be a PEM certificate (-----BEGIN CERTIFICATE-----) or its base64 encoding",
-    });
-    return z.NEVER;
-  }
-  if (blocks.some((block) => block[1] !== "CERTIFICATE")) {
-    ctx.addIssue({ code: "custom", message: "must contain only CERTIFICATE blocks" });
-    return z.NEVER;
-  }
-  for (const [block] of blocks) {
-    try {
-      new X509Certificate(block);
-    } catch {
-      ctx.addIssue({ code: "custom", message: "contains a certificate that cannot be parsed" });
-      return z.NEVER;
-    }
-  }
-  return blocks.map(([block]) => block).join("\n") + "\n";
+  return result.pem;
 });
 
 // Production-only rules, applied after the shape checks above. `allowLocal` lifts them.
